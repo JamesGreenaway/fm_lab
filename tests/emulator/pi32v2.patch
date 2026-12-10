@@ -1,0 +1,109 @@
+diff --git a/emulator/core/src/cpu.rs b/emulator/core/src/cpu.rs
+index 171af20..378ebf1 100644
+--- a/emulator/core/src/cpu.rs
++++ b/emulator/core/src/cpu.rs
+@@ -686,9 +686,10 @@ impl Cpu {
+                 if h & 0xfff0 == 0xffc0 {
+                     self.r[n] = value;
+                     op = "mov_imm32";
+-                } else if matches!(n, 0 | 12 | 13 | 14) {
++                } else if matches!(n, 0 | 11 | 12 | 13 | 14) {
+                     self.sr[n] = value;
+-                    op = "stack_imm32";
++                    if n == 11 { self.interrupts_enabled = value & 0x200 != 0; }
++                    op = "special_imm32";
+                 } else {
+                     return Err(Fault::Unsupported { pc, word: h as u16 });
+                 }
+diff --git a/emulator/core/src/decode.rs b/emulator/core/src/decode.rs
+index 183f039..bf43dd1 100644
+--- a/emulator/core/src/decode.rs
++++ b/emulator/core/src/decode.rs
+@@ -409,7 +409,7 @@ fn wide(h: u32, x: u32) -> Wide {
+     if matches!(h, 0xe1f8 | 0xe1fc) && x & 15 == 0 {
+         return Wide::MultiplyWide;
+     }
+-    if h == 0xe1f6 && d & 1 == 0 && s & 1 == 0 && x & 15 <= 1 {
++    if h == 0xe1f6 && s & 1 == 0 && x & 15 <= 1 {
+         return Wide::DivideWide;
+     }
+     if h == 0xe1d8 && d & 1 == 0 && s == 0 && matches!(x & 15, 0 | 2) {
+@@ -433,7 +433,7 @@ fn wide(h: u32, x: u32) -> Wide {
+     if h == 0xe435 && x & 15 <= 1 {
+         return Wide::Minimum;
+     }
+-    if h & 0xffe0 == 0xebc0 {
++    if matches!(h & 0xffe0, 0xeb80 | 0xebc0) {
+         return Wide::MemoryAdd;
+     }
+     if h & 0xfff0 == 0xea00 {
+@@ -487,7 +487,7 @@ fn wide(h: u32, x: u32) -> Wide {
+     if h & 0xfff0 == 0xe850 {
+         return Wide::BranchBit;
+     }
+-    if matches!(h & 0xffe0, 0xef00 | 0xef80 | 0xefc0) {
++    if matches!(h & 0xffe0, 0xef00 | 0xef40 | 0xef80 | 0xefc0) {
+         return Wide::MemoryMask;
+     }
+     if matches!(
+diff --git a/emulator/core/src/extended.rs b/emulator/core/src/extended.rs
+index 5760516..2e4c508 100644
+--- a/emulator/core/src/extended.rs
++++ b/emulator/core/src/extended.rs
+@@ -379,7 +379,8 @@ pub(crate) fn execute(
+                 }
+                 Wide::DivideWide => {
+                     let dividend = cpu.r[s] as u64 | ((cpu.r[s + 1] as u64) << 32);
+-                    let quotient = if x & 1 == 0 {
++                    let pair = d & 14;
++                    let quotient = if d & 1 == 0 && x & 1 == 0 {
+                         dividend.checked_div(cpu.r[c] as u64)
+                     } else {
+                         (dividend as i64)
+@@ -387,8 +388,8 @@ pub(crate) fn execute(
+                             .map(|n| n as u64)
+                     }
+                     .ok_or(Fault::Unsupported { pc, word: h as u16 })?;
+-                    cpu.r[d] = quotient as u32;
+-                    cpu.r[d + 1] = (quotient >> 32) as u32;
++                    cpu.r[pair] = quotient as u32;
++                    cpu.r[pair + 1] = (quotient >> 32) as u32;
+                     op = "divide_wide";
+                 }
+                 Wide::ShiftWideRegister => {
+@@ -467,7 +468,7 @@ pub(crate) fn execute(
+                     let addr = cpu.r[d] + (h & 31) * 4;
+                     cpu.write(
+                         addr,
+-                        cpu.read(addr, 4)?.wrapping_add(signed(x & 4095, 12) as u32),
++                        cpu.read(addr, 4)?.wrapping_add(if h & 0xffe0 == 0xeb80 { packed(x) } else { signed(x & 4095, 12) as u32 }),
+                     )?;
+                     op = "memory_add";
+                 }
+@@ -717,6 +718,7 @@ pub(crate) fn execute(
+                         addr,
+                         match h & 0xc0 {
+                             0 => old | value,
++                            0x40 => old ^ value,
+                             0x80 => old & value,
+                             _ => old & !value,
+                         },
+diff --git a/emulator/core/src/wasmjit/mod.rs b/emulator/core/src/wasmjit/mod.rs
+index ed52c54..809ee3c 100644
+--- a/emulator/core/src/wasmjit/mod.rs
++++ b/emulator/core/src/wasmjit/mod.rs
+@@ -1725,11 +1725,13 @@ fn wide_instruction(
+             t.load_at(0, 4, false, VALUE);
+             t.body.get(VALUE);
+             if matches!(decode.wide(h, x), Wide::MemoryAdd) {
+-                t.body.i32(signed(x & 4095, 12)).op(I32_ADD);
++                let value = if h & 0xffe0 == 0xeb80 { packed(x) } else { signed(x & 4095, 12) as u32 };
++                t.body.u32(value).op(I32_ADD);
+             } else {
+                 let value = packed(x);
+                 match h & 0xc0 {
+                     0 => t.body.u32(value).op(I32_OR),
++                    0x40 => t.body.u32(value).op(I32_XOR),
+                     0x80 => t.body.u32(value).op(I32_AND),
+                     _ => t.body.u32(!value).op(I32_AND),
+                 };

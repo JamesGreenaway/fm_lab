@@ -104,11 +104,11 @@ def main(stem):
     check("OPERATOR has four banks", len(set(walked)) == 4)
     check("and the fifth press wraps", full(11500) == full(7100))
 
-    # The claim: RATIO is the COARSE and FINE bytes, which are the next bank along, after MODE.
+    # The claim: RATIO is the COARSE and FINE bytes, which are the first two rows of the next bank.
     b_low, b_high = bars(8200), bars(13000)
-    check("x0.50 is coarse 0 and fine 0", b_low[1] == 0 and b_low[2] == 0, f"{b_low[1:3]}")
+    check("x0.50 is coarse 0 and fine 0", b_low[0] == 0 and b_low[1] == 0, f"{b_low[:2]}")
     check("and the empty RATIO bar agreed", r[7100] == 0, f"{r[7100]} px")
-    check("x31.00 is coarse 31 and fine 0", b_high[1] == BAR_W and b_high[2] == 0, f"{b_high[1:3]}")
+    check("x31.00 is coarse 31 and fine 0", b_high[0] == BAR_W and b_high[1] == 0, f"{b_high[:2]}")
     check("and the full RATIO bar agreed", r[11900] == BAR_W, f"{r[11900]} px")
 
     # A tap of the button whose page you are on is the next bank, not a trip to HOME. Proven by
@@ -121,7 +121,7 @@ def main(stem):
     # bar is a byte scaled to 228 pixels over 31 or 99.
     def cf(ms):
         b = bars(ms)
-        return round(b[1] * 31 / BAR_W), round(b[2] * 99 / BAR_W)
+        return round(b[0] * 31 / BAR_W), round(b[1] * 99 / BAR_W)
     check("SEL and a click down from x1.00 is x0.99", cf(20000) == (0, 99), f"{cf(20000)}")
     check("and three up is x1.02: a hundredth a click", cf(21600) == (1, 2), f"{cf(21600)}")
     check("and without SEL the list again, at x1.41", cf(22600) == (1, 41), f"{cf(22600)}")

@@ -136,8 +136,8 @@ typedef struct {
 } dual_layer_t;
 static dual_layer_t dual_layer[2];
 static volatile uint8_t dual_layer_index;
-#define PERFORMANCE_ACTIVE 0x10000u
-#define PERFORMANCE_DUAL 0x20000u
+#define PERFORMANCE_ACTIVE (1u << 16)
+#define PERFORMANCE_DUAL (1u << 17)
 
 static uint8_t edit_amem[DX7II_AMEM];
 static uint8_t audio_amem[2][DX7II_AMEM];
@@ -795,7 +795,7 @@ static int tnote(uint32_t note)
 {
     int n = (int)note + (int)pbuf[pcur][144] - 24;
     uint32_t performance = performance_playback;
-    if (performance & 0x10000u)
+    if (performance & PERFORMANCE_ACTIVE)
         n += (int)(performance & 255u) - 24;
     return n < 0 ? 0 : n > 127 ? 127 : n;
 }
@@ -2215,7 +2215,7 @@ static void app_audio(int32_t *out, uint32_t n)
         mod = dx7ii_modulation(audio_amem[pcur], patch_perf[pcur].range != 0xffu, 0);
         {
             uint32_t performance = performance_playback;
-            if (performance & 0x10000u) {
+            if (performance & PERFORMANCE_ACTIVE) {
                 uint32_t volume = slider_volume != 0xffu ? slider_volume : (performance >> 8) & 127u;
                 mod.volume = mod.volume * volume / 99u;
                 if (dual)
@@ -5671,6 +5671,10 @@ static int app_sysex(const uint8_t *p, uint32_t n)
             bankmsg[2] = device;
             bankmsg[3] = 0x09u; bankmsg[4] = 0x20u; bankmsg[5] = 0;
             memcpy(bankmsg + 6, bankv + b * BANK_V * 128u, BANK_V * 128u);
+            /* Legacy FM Lab stored operator shapes in the keyboard-curve byte's spare bits. */
+            for (uint32_t i = 0; i < BANK_V; i++)
+                for (uint32_t op = 0; op < 6u; op++)
+                    bankmsg[6u + i * 128u + op * 17u + 11u] &= 0x0fu;
             bankmsg[6u + BANK_V * 128u] = dx_syx_sum(bankmsg + 6, BANK_V * 128u);
             say_bank(b, sysex_send(bankmsg, sizeof bankmsg) ? "SEND FAILED" : "SENT");
         } else if (p[2] == 0x00u) {
@@ -6389,7 +6393,7 @@ static int fm_midi_dispatch(uint32_t st, uint32_t d1, uint32_t d2)
         const uint8_t *performance = companion_store.performance_edit;
         if (d1 == 64u || d1 == 66u) {
             uint32_t allowed = performance[d1 == 64u ? 9u : 11u] & parts;
-            ev_push_parts(d1 == 64u ? EV_SUSTAIN : EV_SOSTENUTO, d2 >= 64u, allowed);
+            ev_push_parts(d1 == 64u ? EV_SUSTAIN : EV_SOSTENUTO, d2 >= 64u, 0, allowed);
             return MI_CONTROL;
         }
         if (d1 == 65u)
@@ -6404,7 +6408,7 @@ static int fm_midi_dispatch(uint32_t st, uint32_t d1, uint32_t d2)
     if (!(parts & 1u))
         return MI_CONTROL;
     action = mi_receive(kind,d1,d2);
-    if (action == MI_PEDAL) ev_push(EV_SUSTAIN,d2 >= 64u,0);
+    if (action == MI_PEDAL) ev_push_parts(EV_SUSTAIN,d2 >= 64u,0,1u);
     else if (action == MI_RESET) {
         ev_push_parts(EV_SUSTAIN, 0, 0, 1u);
         ev_push_parts(EV_SOSTENUTO, 0, 0, 1u);

@@ -19,7 +19,7 @@
 1600 enc 0 1
 1800 shot
 
-# The analyser is where the filter lives, so its four knobs are the filter's: CUT RESO TYPE SPAN.
+# The analyser exposes SPAN on the fourth knob.
 2000 btn 8
 2200 shot
 

@@ -13,6 +13,7 @@
 2300 midi 0xB0 21 127
 2400 shot
 2500 enc 0 4
+2550 enc 6 1
 2600 btn 3
 2700 midi 0xB0 22 0
 2800 shot

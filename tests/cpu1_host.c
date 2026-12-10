@@ -39,35 +39,37 @@ static int fm1_cpu1_wait_until(uint32_t deadline)
     fm1_cpu1_on = 0; fm1_cpu1_gave_up = 2; return -1;
 }
 #include "fm_cpu1.c"
-void fm_cpu1_reference_compute(void *state, int32_t *out, int32_t pitch, uint32_t os, uint32_t peg_off);
 static void *host_work(void *arg)
 {
     uint32_t i;
     (void)arg;
     if (jobs != 3u || partial == UINT32_MAX) { work(0); return 0; }
     for (i = 0; i < fm_cpu1_job.count && i < partial; i++)
-        fm_cpu1_voice(&fm_cpu1_job.voice[i],fm_cpu1_job.mix,
+        fm_cpu1_voice(&fm_cpu1_job.voice[i],
+                      (fm_cpu1_job.right_mask >> fm_cpu1_job.index[i]) & 1u
+                          ? fm_cpu1_job.right : fm_cpu1_job.mix,
                       fm_cpu1_job.g0[i],fm_cpu1_job.g1[i],fm_cpu1_job.ge,
                       fm_cpu1_job.pitch,fm_cpu1_job.os,fm_cpu1_job.peg_off,fm_cpu1_job.bus);
     failed = 1;
     return 0;
 }
 
-static void serial(dxv_t voices[8], int32_t *out, uint32_t active,
+static void serial(dxv_t voices[8], int32_t *out, int32_t *right, uint32_t right_mask, uint32_t active,
                    const int32_t g0[8], const int32_t g1[8], uint32_t ge, int32_t pitch)
 {
     uint32_t i, v, m = DX_N << dx_os, lg = DX_LG_N+dx_os;
     int32_t one[2*DX_N];
-    for (i = 0; i < m; i++) out[i] = 0;
+    for (i = 0; i < m; i++) out[i] = right[i] = 0;
     for (v = 0; v < 8u; v++) {
         if (!(active >> v & 1u)) continue;
-        if (!ge) { fm_cpu1_reference_compute(&voices[v],out,pitch,dx_os,dx_peg_off); continue; }
+        int32_t *lane = (right_mask >> v) & 1u ? right : out;
+        if (!ge) { dx_compute(&voices[v],lane,pitch); continue; }
         for (i = 0; i < m; i++) one[i] = 0;
-        fm_cpu1_reference_compute(&voices[v],one,pitch,dx_os,dx_peg_off);
+        dx_compute(&voices[v],one,pitch);
         {
             int32_t g = g0[v] << lg, dg = g1[v]-g0[v];
             for (i = 0; i < m; i++) {
-                out[i] += ((one[i] >> 8)*(g >> lg)) >> 4;
+                lane[i] += ((one[i] >> 8)*(g >> lg)) >> 4;
                 g += dg;
             }
         }
@@ -93,7 +95,7 @@ int main(void)
                 mode = variant != 0; partial = variant < 2u ? UINT32_MAX : variant-2u;
                 fm1_cpu1_on = fm_cpu1_enabled = 1; jobs = failed = fm_cpu1_failures = 0;
                 for (step = 0; step < 24u; step++) {
-                    int32_t a[2*DX_N], b[2*DX_N], g0[8], g1[8];
+                    int32_t a[2*DX_N], b[2*DX_N], ar[2*DX_N], br[2*DX_N], g0[8], g1[8];
                     uint32_t ge = step%3u != 0;
                     int32_t pitch = ((int32_t)(step%5u)-2)*65536;
                     dx_os = step&1u; dx_peg_off = (step/2u)&1u;
@@ -125,9 +127,12 @@ int main(void)
                     fm_cpu1_begin(fm1_ticks(),256);
                     if (step%6u == 1) fm_cpu1_deadline = atomic_load(&ticks)+599u*24u;
                     if (step%6u == 2) fm_cpu1_deadline = atomic_load(&ticks)+600u*24u;
-                    serial(reference,a,(1u << count)-1u,g0,g1,ge,pitch);
-                    fm_cpu1_render(candidate,b,(1u << count)-1u,g0,g1,ge,pitch,dx_os,dx_peg_off);
+                    uint32_t active = (1u << count) - 1u;
+                    uint32_t right_mask = step % 3u == 1u ? 0x66u & active : 0u;
+                    serial(reference,a,ar,right_mask,active,g0,g1,ge,pitch);
+                    fm_cpu1_render_split(candidate,b,br,right_mask,active,g0,g1,ge,pitch,dx_os,dx_peg_off);
                     if (memcmp(a,b,(DX_N << dx_os)*sizeof *a) ||
+                        memcmp(ar,br,(DX_N << dx_os)*sizeof *ar) ||
                         memcmp(reference,candidate,sizeof reference)) {
                         fprintf(stderr,"FM mismatch alg=%u voices=%u variant=%u step=%u\n",alg,count,variant,step);
                         return 1;
@@ -140,7 +145,7 @@ int main(void)
                 }
             }
     if (!recoveries || !fm_cpu1_skipped || !fm_cpu1_jobs) return 1;
-    printf("FM CPU1: %u output/full-state comparisons, %u retirement recoveries; all algorithms, waves, rates, envelopes and late admission passed\n",
+    printf("FM CPU1: %u output/full-state comparisons, %u retirement recoveries; all algorithms, LFO waves, rates, envelopes and late admission passed\n",
            comparisons,recoveries);
     return 0;
 }

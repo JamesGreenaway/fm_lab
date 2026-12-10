@@ -6,11 +6,9 @@
 
 A tap gives the four mixes, HOME takes them off, and a hold opens the effects page.
 """
-import sys, os
+import sys
 
-D = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "host")
-if len(sys.argv) > 1:
-    D = sys.argv[1]
+STEM = sys.argv[1] if len(sys.argv) > 1 else "build/host/fx"
 BANNER_Y = (18, 50)                     # HOME's banner, which says what the knobs have become
 LEG_Y = (208, 222)
 TITLE_Y = (18, 44)                      # the banner's big line, without what a button just said                      # what the four knobs are, under the four knobs
@@ -26,7 +24,7 @@ def ok(name, good, detail=""):
 
 
 def ppm(ms):
-    with open(os.path.join(D, "fx-%d.ppm" % ms), "rb") as f:
+    with open(f"{STEM}-{ms}.ppm", "rb") as f:
         d = f.read()
     return d[-240 * 240 * 3:]
 

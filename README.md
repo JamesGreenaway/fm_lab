@@ -808,21 +808,12 @@ FM-1 goes there by itself. Back to another firmware, or to the official one, wit
 
 ## Trying a change without the hardware
 
-Host runners enable CPU1 by default; set `FM_CPU1=0` for the serial path.
-For the threaded voice/original-state oracle, extract the immutable 1.3.3 baseline from its Git tag:
+Run `python3 tests/run_suite.py` for the full host suite. See [Firmware testing](docs/TESTING.md)
+for target builds, emulator setup and hardware checks. Host runners enable CPU1 by default;
+set `FM_CPU1=0` for the serial path.
 
-```sh
-mkdir -p build/cpu1-tests/serial-reference
-git show v1.3.3:firmware/src/dx7_core.c > build/cpu1-tests/serial-reference/dx7_core.c
-git show v1.3.3:firmware/src/dx7_tables.h > build/cpu1-tests/serial-reference/dx7_tables.h
-cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -pthread \
-  -fsanitize=address,undefined -fno-sanitize-recover=all -Ifirmware/src \
-  tests/cpu1_host.c tests/cpu1_reference.c -o build/cpu1-tests/voices-asan
-ASAN_OPTIONS=detect_leaks=0 build/cpu1-tests/voices-asan
-```
-
-This requires a Git checkout with `v1.3.3` available, not only a release source ZIP.
-Use `-fsanitize=thread -no-pie` instead of the ASan/UBSan flags for the race-detector run.
+The threaded CPU1 test compares the current engine rendered serially with the worker path,
+including worker retirement, stereo routing, and complete voice-state comparisons.
 
 The flash compatibility test uses the same chip checks and completion loop as the RAM driver. It covers
 both known chips, unknown IDs, slow and stuck operations, and timer wraparound:

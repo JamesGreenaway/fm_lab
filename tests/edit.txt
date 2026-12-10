@@ -8,8 +8,7 @@
 # means a frequency in FIXED, and -- the claim that matters -- is nothing but the COARSE and FINE
 # bytes, which sit on the very next bank so they can be read directly.
 #
-# OPERATOR bank 1 is LEVEL, RATIO, DETUNE, WAVE, so RATIO is KNOB2 = enc 3. Bank 2 is MODE, COARSE,
-# FINE, VEL SENS: MODE is KNOB1 = enc 2 there.
+# Bank 1 has LEVEL, RATIO, DETUNE and MODE. Bank 2 starts with COARSE and FINE.
 0 btn 8
 200 btn 6 600
 
@@ -40,21 +39,12 @@
 4700 shot
 
 # FIXED makes the same two bytes a frequency, and the row follows: four decades in four hundred
-# steps, so the bar moves by a quarter of its length per decade instead of by one entry. MODE is
-# the first knob of the next bank, so a tap goes there and three more come round to RATIO again.
-4800 btn 6
-4900 enc 2 1
-5000 btn 6
-5100 btn 6
-5200 btn 6
+# steps, so the bar moves by a quarter of its length per decade. Change MODE with KNOB4.
+4900 enc 5 1
 5400 shot
 5500 enc 3 50
 5700 shot
-5800 btn 6
-5900 enc 2 -1
-6000 btn 6
-6100 btn 6
-6200 btn 6
+5900 enc 5 -1
 
 # The claim that matters: RATIO is nothing but the COARSE and FINE bytes, which are the next bank
 # along. Drive RATIO to the bottom of its list -- x0.50 is coarse 0 and fine 0 -- and read them.

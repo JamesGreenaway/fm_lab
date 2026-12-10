@@ -46,8 +46,9 @@ check("PRESETS and ALGORITHM navigate groups/targets without changing the four k
       and row(14850, 38, 114) != row(14950, 38, 114)
       and row(14950, 38, 114) != row(15050, 38, 114)
       and all(cell(14500, knob) == cell(15050, knob) for knob in range(4)))
-check("centered TONE selector shows all five distinct target rows",
-      all(any(row(15050, y)) for y in (58, 76, 94, 112, 130)))
+check("TONE selector shows three targets after removing the filter destinations",
+      all(any(row(15050, y, 8)) for y in (76, 94, 112))
+      and not any(row(15050, 58, 8)) and not any(row(15050, 130, 8)))
 check("navigation hint removed and lowered bars sit just above the labels",
       not any(row(3500, 152, 24)) and any(row(3500, 202, 4))
       and not any(row(3500, 206, 2)) and any(row(3500, 208)))

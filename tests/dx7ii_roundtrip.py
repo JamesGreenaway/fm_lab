@@ -86,4 +86,66 @@ with tempfile.TemporaryDirectory() as directory:
     assert run(additional + foreign_voice, voice_request) == [default_reply, voice]
     assert run(additional, b"", b"", b"", b"", b"", b"", b"", voice, voice_request) == [default_reply, voice]
 
-print("DX7II voice and bank round trips passed")
+    # Older FM Lab banks used the spare bits for operator waves. Re-export
+    # canonical DX7 bytes while preserving the two key-scaling curves.
+    legacy = bytearray(bank[6:-2])
+    for slot in range(32):
+        for op in range(6):
+            legacy[128 * slot + 17 * op + 11] |= ((slot + op) % 7 + 1) << 4
+    assert run(dump(9, legacy), request(9)) == [bank]
+
+    # Named edit buffers and both internal tuning slots are independent.
+    performance = bytearray(51)
+    performance[41:] = b"SUITE EDIT"
+    edit_id = b"LM  8973PE"
+    sys_id = b"LM  8973S "
+    system = bytearray(85)
+    system[14], system[15] = 3, 1
+    pmem_id = b"LM  8973PM"
+    tuning_ids = (b"LM  MCRYE ", b"LM  MCRYM\0", b"LM  MCRYM\1")
+    scaling_id = b"LM  FKSYE "
+    tuning = [bytes([10 + slot, 0]) * 128 for slot in range(3)]
+    scaling = bytes(range(48, 64)) * 30 + bytes(range(48, 60))
+    records = [
+        (edit_id, performance),
+        (pmem_id, bytes(32 * 51)),
+        (sys_id, system),
+        *zip(tuning_ids, tuning),
+        (scaling_id, scaling),
+    ]
+    payloads = [dump(126, identifier + content) for identifier, content in records]
+    requests = b"".join(request(126, identifier) for identifier, _ in records)
+    assert run(*payloads, requests) == payloads
+
+    def invalidate_checksum(frame):
+        return frame[:-2] + bytes([frame[-2] ^ 1, 247])
+
+    # Reject a malformed record without replacing the previously accepted data.
+    first_tune = dump(126, tuning_ids[1] + tuning[1])
+    wrong_slot = dump(126, b"LM  MCRYM\2" + tuning[2])
+    invalid_scaling = dump(126, scaling_id + bytes(492))
+    invalid_tune = invalidate_checksum(dump(126, tuning_ids[1] + tuning[2]))
+    assert run(first_tune, dump(126, scaling_id + scaling), wrong_slot,
+               invalid_tune, invalid_scaling,
+               request(126, tuning_ids[1]) + request(126, b"LM  MCRYM\2")
+               + request(126, scaling_id)) == [first_tune, dump(126, scaling_id + scaling)]
+
+    # RAM4 frames carry length and checksum per record, not per frame.
+    def cartridge(identifier, content):
+        return bytes([240, 67, 3, 126]) + b"".join(
+            dump(126, identifier + row)[4:-1] for row in content
+        ) + bytes([247])
+
+    cart_tune = b"LM  MCRYC "
+    cart_scale = b"LM  FKSYC "
+    cart_tunings = cartridge(cart_tune, [bytes([row, 1]) * 128 for row in range(63)])
+    cart_scalings = cartridge(cart_scale, [bytes([48 + row % 16, 63]) * 246 for row in range(32)])
+    cart_requests = request(126, cart_tune) + request(126, cart_scale)
+    assert run(cart_tunings, cart_scalings, cart_requests) == [cart_tunings, cart_scalings]
+    assert run(cart_requests) == [cart_tunings, cart_scalings]
+    assert run(invalidate_checksum(cart_tunings), cart_requests) == [cart_tunings, cart_scalings]
+    protect = bytes([240, 67, 19, 25, 83, 2, 247])
+    replacement = cartridge(cart_tune, [bytes(256)] * 63)
+    assert run(protect, replacement, cart_requests) == [cart_tunings, cart_scalings]
+
+print("DX7II voice, bank, named data and RAM4 round trips passed")

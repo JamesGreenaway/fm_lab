@@ -18,9 +18,11 @@ static void reset(void)
     memset(sq_left,0,sizeof sq_left); seq_run = arp_on = rec = chord_n = arpkeys = rkeys = 0;
     sq_n = 0; arp_note = 0xFFu; clk_a = 0; midi_silence = 1;
     edit_has_amem = global_monomode = 0;
+    performance_mode = performance_playback = 0;
+    midi_sostenuto = 0;
     opmute = pcur = modified = 0; dx_os = os_want = 0; sr_hz = FS; crush_sh = out_mono = 0;
     dx_init_voice(edit); memcpy(other,edit,sizeof edit); patch_publish();
-    glo_sync(); flt_sync(); fx_sync(); pl_sync();
+    glo_sync(); fx_sync(); pl_sync();
 }
 
 static void audio(uint32_t blocks)
@@ -46,11 +48,11 @@ int main(void)
     for (i = 0; i < NV; i++) send(0x80,60+i,0);
     audio(1);
     sustained = 0; for (i = 0; i < NV; i++) sustained += vst[i].sustained;
-    CHECK(sustained == NV && v_lit == 255u,"all eight voices sustain until pedal release");
+    CHECK(sustained == NV && v_lit == (1u << NV) - 1u,"all voices sustain until pedal release");
     send(0x90,60,110); audio(1);
     held = sustained = 0;
     for (i = 0; i < NV; i++) { held += vst[i].held; sustained += vst[i].sustained; }
-    CHECK(held == 1u && sustained == 7u,"repeated pedal-held note reuses one voice");
+    CHECK(held == 1u && sustained == NV - 1u,"repeated pedal-held note reuses one voice");
     send(0x90,90,100); audio(1);
     CHECK(vst[0].held && vst[0].note == 60u,"stealing favors sustained over physically held voices");
     mapping = mi_config; edit[134] = 31; patch_publish(); audio(1);
@@ -64,6 +66,18 @@ int main(void)
     send(0x80,64,0); audio(1); CHECK(vst[0].note == 60u && vst[0].held,"mono fallback remains physical last-note priority");
     send(0x80,60,0); audio(1); CHECK(vst[0].sustained && !mheld,"mono last key sustains");
     send(0xB0,121,0); audio(80); CHECK(!v_lit && !midi_sustain,"reset controllers releases mono pedal ownership");
+
+    reset();
+    performance_mode = 1;
+    performance_playback = PERFORMANCE_DUAL;
+    companion_store.performance_edit[9] = 1;
+    companion_store.performance_edit[11] = 2;
+    send(0xB0,64,127); audio(1);
+    CHECK(midi_sustain == 1u, "performance sustain reaches only enabled part A");
+    send(0xB0,66,127); audio(1);
+    CHECK(midi_sostenuto == 2u, "performance sostenuto reaches only enabled part B");
+    send(0xB0,64,0); send(0xB0,66,0); audio(1);
+    CHECK(!midi_sustain && !midi_sostenuto, "performance pedals clear their own parts");
 
     reset();
     edit_has_amem = 1;
