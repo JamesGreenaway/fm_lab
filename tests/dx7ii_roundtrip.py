@@ -148,4 +148,174 @@ with tempfile.TemporaryDirectory() as directory:
     replacement = cartridge(cart_tune, [bytes(256)] * 63)
     assert run(protect, replacement, cart_requests) == [cart_tunings, cart_scalings]
 
+    edit_checks = 0
+
+    def parameter(group, *data, device=3):
+        return bytes([0xf0, 0x43, 0x10 | device, group, *data, 0xf7])
+
+    def expect_edit(label, actual, expected):
+        global edit_checks
+        assert len(actual) == len(expected), f"{label}: expected {len(expected)} replies, got {len(actual)}"
+        for index, (got, want) in enumerate(zip(actual, expected)):
+            if got != want:
+                offset = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b),
+                              min(len(got), len(want)))
+                raise AssertionError(f"{label}: reply {index + 1}, frame offset {offset}, "
+                                     f"expected {want[offset:offset + 1].hex() or 'EOF'}, "
+                                     f"got {got[offset:offset + 1].hex() or 'EOF'}")
+        edit_checks += 1
+
+    # Field order and bit widths from Texed 21a92be, dx7-format/src/amem.ts.
+    # A nonzero baseline catches both overwritten neighbours and stale bits.
+    field_max = ([1] * 6 + [7] * 6 + [3, 1, 1, 3, 15, 15, 3, 7, 1, 15]
+                 + [127] * 16 + [7] + [127] * 8 + [7, 1])
+    assert len(field_max) == 49
+    seed_aced = bytes(1 if limit == 1 else limit // 2 for limit in field_max)
+    seed_voice = dump(126, b"LM  8973AE" + seed_aced) + voice
+    for field, maximum in enumerate(field_max):
+        value = 0 if maximum == 1 else maximum
+        changed = bytearray(seed_aced)
+        changed[field] = value
+        edit = parameter(0x18, field, value)
+        want = [dump(126, b"LM  8973AE" + changed), voice]
+        expect_edit(f"ACED field {field}", run(seed_voice, edit + voice_request), want)
+        if maximum < 127:
+            invalid = parameter(0x18, field, maximum + 1)
+            expect_edit(f"ACED field {field} rejects overflow",
+                        run(seed_voice, edit + invalid + voice_request), want)
+
+    # Compare representative packed AMEM bytes after using the actual voice
+    # save path. The packed targets and values are from Texed's bit layout.
+    for label, field, value, byte, before, after in (
+        ("OP1 fractional scaling", 5, 1, 0, 0x01, 0x21),
+        ("OP6 AM sensitivity", 6, 5, 1, 0x20, 0x25),
+        ("pitch-bend range", 16, 9, 5, 0x08, 0x24),
+        ("stepped bend", 17, 5, 6, 0x20, 0x25),
+        ("portamento step", 21, 7, 7, 0x01, 0x0f),
+        ("mod wheel pitch depth", 23, 63, 9, 0x05, 0x3f),
+        ("FC1 as CS1", 48, 1, 34, 0x04, 0x0c),
+    ):
+        base_packed = bytearray(1120)
+        base_packed[byte] = before
+        packed = bytearray(base_packed)
+        packed[byte] = after
+        expect_edit(label, run(dump(6, base_packed) + bank, "enc 6 20",
+                               parameter(0x18, field, value), "btn 9", "btn 9", request(6)),
+                    [dump(6, packed)])
+
+    # Texed performance.ts independently identifies fields 0, 1 and 2.
+    # Other PCED labels here assert FM Lab's documented implementation
+    # contract. They await a Yamaha before-and-after hardware capture.
+    perf_fields = ((0, 1, "Dual mode"), (1, 7, "voice A"), (2, 36, "voice B"),
+                   (3, 11, "tuning selection"), (4, 5, "tuning key"),
+                   (5, 3, "tuned parts"), (6, 2, "dual detune"), (9, 2, "sustain routing"),
+                   (11, 2, "sostenuto routing"), (13, 28, "transpose"),
+                   (15, 62, "dual balance"), (16, 81, "performance volume"),
+                   (17, 8, "CS1 assignment"), (18, 9, "CS2 assignment"),
+                   (19, 5, "CS part routing"),
+                   (20, 1, "pan mode"), (21, 82, "pan range"), (22, 1, "pan source"),
+                   *((23 + stage, 71, f"pan rate {stage + 1}") for stage in range(4)),
+                   *((27 + stage, 36, f"pan level {stage + 1}") for stage in range(4)),
+                   (31, ord("A"), "name start"), (50, ord("Z"), "name end"))
+    for field, value, label in perf_fields:
+        changed = bytearray(performance)
+        changed[field] = value
+        expect_edit(f"PCED {label}", run(dump(126, edit_id + performance),
+                    parameter(0x19, field, value) + request(126, edit_id)),
+                    [dump(126, edit_id + changed)])
+
+    # A tuning selection must change the active edit buffer, without altering
+    # either of the two stored tables. Texed microtuning.ts defines the wire
+    # table shape. The slot selector values are FM Lab's contract.
+    for slot in (0, 1):
+        setup = bytearray(performance)
+        setup[5] = 1
+        expect_edit(f"recall tuning slot {slot}", run(
+            dump(126, tuning_ids[1] + tuning[1]) + dump(126, tuning_ids[2] + tuning[2]),
+            dump(126, edit_id + setup), parameter(0x19, 3, 11 + slot),
+            b"".join(request(126, identifier) for identifier in tuning_ids)),
+            [dump(126, tuning_ids[0] + tuning[slot + 1]),
+             dump(126, tuning_ids[1] + tuning[1]), dump(126, tuning_ids[2] + tuning[2])])
+
+    # Every key in a 128-key, MSB/LSB-ordered table.
+    for key in range(128):
+        changed = bytearray(tuning[0])
+        changed[key * 2:key * 2 + 2] = bytes([67, 125])
+        expect_edit(f"tuning key {key}", run(dump(126, tuning_ids[0] + tuning[0]),
+                    parameter(0x18, 126, key, 67, 125) + request(126, tuning_ids[0])),
+                    [dump(126, tuning_ids[0] + changed)])
+
+    # The protocol uses six records of 41 values (offset, then 40
+    # key groups), each sent as two printable nibbles. Raw archive frames
+    # corroborate the payload encoding, while edit selectors are FM Lab's contract.
+    for op in range(6):
+        for group in range(41):
+            changed = bytearray(scaling)
+            offset = 2 * (op * 41 + group)
+            changed[offset:offset + 2] = b";<"  # $BC as two nibbles plus $30
+            expect_edit(f"FKS operator {op}, group {group}", run(dump(126, scaling_id + scaling),
+                        parameter(0x18, 127, op, group, 1, 60) + request(126, scaling_id)),
+                        [dump(126, scaling_id + changed)])
+    for op, group, hi, lo in ((6, 0, 0, 10), (0, 41, 0, 10), (0, 0, 2, 0)):
+        expect_edit(f"reject FKS {op}/{group}/{hi}/{lo}", run(dump(126, scaling_id + scaling),
+                    parameter(0x18, 127, op, group, hi, lo) + request(126, scaling_id)),
+                    [dump(126, scaling_id + scaling)])
+
+    # Archive system dumps establish the envelope and body size. The raw
+    # offsets and live edit selectors here are FM Lab's contract.
+    for address, offset, value, label in (
+        (64, 0, 4, "transmit channel"), (65, 1, 1, "MIDI transmit enabled"),
+        (66, 2, 5, "receive channel A"), (67, 3, 7, "receive channel B"),
+        (68, 4, 1, "omni"), (69, 5, 11, "MIDI control A"),
+        (71, 7, 13, "CS1 CC"), (72, 8, 14, "CS2 CC"), (73, 9, 2, "key parity"),
+        (74, 10, 2, "program change transmit mode"), (75, 11, 1, "local control"),
+        (76, 12, 1, "transmit memory half"),
+        (78, 14, 7, "device number"),
+        (64, 20, 65, "master tune"),
+    ):
+        changed = bytearray(system)
+        changed[offset] = value
+        group = 4 if label == "master tune" else 0x19
+        device = value if label == "device number" else 3
+        expect_edit(f"system {label}", run(dump(126, sys_id + system),
+                    parameter(group, address, value) + request(126, sys_id, device)),
+                    [dump(126, sys_id + changed, device)])
+
+    # Yamaha TX802 MIDI spec §§1.4/2.2 defines Receive Block, and
+    # the DX7s manual includes it in System Setup (p. 77 and Add-14).
+    lower = parameter(0x19, 0x4d, 0)
+    upper = parameter(0x19, 0x4d, 1)
+    system_with_half = bytearray(system)
+    system_with_half[13] = 1
+    expect_edit("Receive Block updates System Setup",
+                run(dump(126, sys_id + system), upper + request(126, sys_id)),
+                [dump(126, sys_id + system_with_half)])
+    expect_edit("invalid Receive Block leaves selection intact",
+                run(dump(126, sys_id + system_with_half),
+                    parameter(0x19, 0x4d, 2) + request(126, sys_id)),
+                [dump(126, sys_id + system_with_half)])
+    expect_edit("system receive memory half through bulk",
+                run(dump(126, sys_id + system_with_half), request(126, sys_id)),
+                [dump(126, sys_id + system_with_half)])
+
+    changed_bank = bytearray(bank[6:-2])
+    changed_bank[118:128] = b"UPPER BANK"
+    upper_bank = dump(9, changed_bank)
+    expect_edit("Receive Block survives idle time and repeated VMEM dumps",
+                run(lower + bank, upper, *([b""] * 8), bank, upper_bank,
+                    lower + request(9) + upper + request(9)),
+                [bank, upper_bank])
+    expect_edit("System Setup keeps receive and transmit halves independent",
+                run(dump(126, sys_id + system), lower + bank, upper, *([b""] * 8),
+                    bank, upper_bank, request(9),
+                    parameter(0x19, 76, 1) + request(9), request(126, sys_id)),
+                [bank, upper_bank,
+                 dump(126, sys_id + system_with_half[:12] + bytes([1]) + system_with_half[13:])])
+    expect_edit("bank selection is isolated by device without System Setup",
+                run(lower + bank, upper + upper_bank, dump(9, bank[6:-2], device=4),
+                    request(9) + request(9, device=4)),
+                [upper_bank, dump(9, bank[6:-2], device=4)])
+
+    print(f"{edit_checks} field-edit checks matched complete SysEx replies")
+
 print("DX7II voice, bank, named data and RAM4 round trips passed")

@@ -22,6 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", action="store_true", help="also build both JieLi firmware images")
     parser.add_argument("--emulator", type=Path, help="also build and run both images in the pinned FM-1 emulator checkout")
+    parser.add_argument("--texed", type=Path, help="also compare SysEx against hash-pinned Texed fixtures")
     parser.add_argument("--only", nargs="+", help="run selected named host cases")
     args = parser.parse_args()
     os.chdir(ROOT)
@@ -58,6 +59,8 @@ def main():
 
     for name in args.only or cases:
         run(name, cases[name])
+    if args.texed:
+        run("dx7ii-external-fixtures", [sys.executable, "tests/dx7ii_fixtures.py", args.texed.resolve()])
     if args.target or args.emulator:
         images = {}
         for mode, flags in (("single-core", ["--single-core"]), ("dual-core", [])):
@@ -79,10 +82,11 @@ git apply --reverse --check "$2"
                     run(f"emulator-{mode}", ["cargo", "run", "--release", "--locked",
                         "--manifest-path", "emulator/Cargo.toml", "--example", "fmlab_smoke",
                         "--", image], emu)
-                if "dual-core" in images:
+                if "dual-core" in images and run("emulator-bank-fixture",
+                        [sys.executable, "tests/mksyx.py", LOGS]):
                     run("emulator-voice-count", ["cargo", "run", "--release", "--locked",
                         "--manifest-path", "emulator/Cargo.toml", "--example", "fmlab_smoke",
-                        "--", ROOT / "build/fmlab.elf"], emu)
+                        "--", ROOT / "build/fmlab.elf", LOGS / "bank.syx"], emu)
     print(f"{len(passed)} passed, {len(failed)} failed")
     return bool(failed)
 

@@ -135,9 +135,9 @@ typedef struct {
     uint8_t scaling[246], pan_rates[4], pan_levels[4];
 } dual_layer_t;
 static dual_layer_t dual_layer[2];
-static volatile uint8_t dual_layer_index;
 #define PERFORMANCE_ACTIVE (1u << 16)
 #define PERFORMANCE_DUAL (1u << 17)
+#define PERFORMANCE_LAYER_SHIFT 18u
 
 static uint8_t edit_amem[DX7II_AMEM];
 static uint8_t audio_amem[2][DX7II_AMEM];
@@ -176,7 +176,7 @@ static part_midi_t part_b_input, part_b_published[2];
 static volatile uint8_t part_b_index;
 static uint8_t slider_portamento = 0xffu, slider_volume = 0xffu;
 static uint8_t slider_ams[6];
-static volatile uint32_t performance_playback; /* active bit, transpose, total volume */
+static volatile uint32_t performance_playback; /* active/dual flags, snapshot index, volume, transpose */
 #define DX7II_PCED_BYTES 51u
 #define DX7II_PERFORMANCES 32u
 #define DX7II_PMEM_BYTES (DX7II_PERFORMANCES * DX7II_PCED_BYTES)
@@ -895,7 +895,7 @@ static void v_start_parts(uint32_t note, uint32_t vel, uint32_t parts)
 {
     uint32_t count = unison_count(), picked = 0, lane, index = pcur;
     uint32_t dual = performance_playback & PERFORMANCE_DUAL;
-    const dual_layer_t *layer = &dual_layer[dual_layer_index];
+    const dual_layer_t *layer = &dual_layer[(performance_playback >> PERFORMANCE_LAYER_SHIFT) & 1u];
     uint32_t second = dual ? (layer->has_amem && (layer->amem[5] & 2u) ? 4u : 1u) : 0u;
     uint32_t time = portamento_time(index), step = (audio_amem[index][7] >> 1) & 15u;
     uint32_t next = (uint32_t)tnote(note), v, had_previous = vst[v_last].age != 0;
@@ -1280,7 +1280,7 @@ static dual_keys_t dual_keys[2];
 
 static uint32_t dual_mono_mask(void)
 {
-    const dual_layer_t *layer = &dual_layer[dual_layer_index];
+    const dual_layer_t *layer = &dual_layer[(performance_playback >> PERFORMANCE_LAYER_SHIFT) & 1u];
     return (patch_perf[pcur].mono ? 1u : 0u) |
            (layer->has_amem && (layer->amem[5] & 1u) ? 2u : 0u);
 }
@@ -1300,7 +1300,7 @@ static int dual_drop(dual_keys_t *stack, uint32_t note)
 
 static int dual_retarget(uint32_t part, uint32_t note, uint32_t velocity)
 {
-    const dual_layer_t *layer = &dual_layer[dual_layer_index];
+    const dual_layer_t *layer = &dual_layer[(performance_playback >> PERFORMANCE_LAYER_SHIFT) & 1u];
     const uint8_t *patch = part ? layer->voice : midi_voice;
     const uint8_t *amem = part ? layer->amem : audio_amem[pcur];
     const part_midi_t *controls = &part_b_published[part_b_index];
@@ -2201,8 +2201,10 @@ static void app_audio(int32_t *out, uint32_t n)
 
     for (b = 0; b < n; b += DX_N) {
         mi_tick(DX_N); fm_midi_prepare(&live_effects);
-        const dual_layer_t *layer = &dual_layer[dual_layer_index];
-        uint32_t dual = performance_playback & PERFORMANCE_DUAL;
+        uint32_t performance = performance_playback;
+        const dual_layer_t *layer = &dual_layer[(performance >> PERFORMANCE_LAYER_SHIFT) & 1u];
+        uint32_t dual = performance & PERFORMANCE_DUAL;
+        uint32_t pan_output = (performance & PERFORMANCE_ACTIVE) && !layer->pan_mode;
         uint32_t split_output = dual && layer->pan_mode, right_mask = 0;
         if (split_output && !was_split) {
             memset(hb_right, 0, sizeof hb_right);
@@ -2213,21 +2215,18 @@ static void app_audio(int32_t *out, uint32_t n)
         ge = dual || !genv_idle();
         controller_pitch = voice_bend()*65536/12;
         mod = dx7ii_modulation(audio_amem[pcur], patch_perf[pcur].range != 0xffu, 0);
-        {
-            uint32_t performance = performance_playback;
-            if (performance & PERFORMANCE_ACTIVE) {
-                uint32_t volume = slider_volume != 0xffu ? slider_volume : (performance >> 8) & 127u;
-                mod.volume = mod.volume * volume / 99u;
-                if (dual)
-                    layer_b.volume = layer_b.volume * volume / 99u;
-            }
+        if (performance & PERFORMANCE_ACTIVE) {
+            uint32_t volume = slider_volume != 0xffu ? slider_volume : (performance >> 8) & 127u;
+            mod.volume = mod.volume * volume / 99u;
+            if (dual)
+                layer_b.volume = layer_b.volume * volume / 99u;
         }
         pl_tick(pq);                            /* the arpeggiator and the phrase, on the block */
         update_bend_gates(patch_perf[pcur].bend_mode, 0);
-        if (dual) {
+        if (dual)
             update_bend_gates((layer->amem[6] >> 4) & 3u, 1);
+        if (dual || pan_output)
             advance_pan_envelope(layer);
-        }
         start = fm1_ticks(); parts.control += start-tick;
         for (i = 0; i < m; i++)
             mono[i] = 0;
@@ -2364,7 +2363,7 @@ static void app_audio(int32_t *out, uint32_t n)
             clk_ph += clk_inc;
             clk_a -= CLK_A0 / CLK_LEN;
         }
-        if (dual && !layer->pan_mode) {
+        if (pan_output) {
             int32_t pan = dual_pan_position(layer);
             int32_t left = pan > 0 ? 32768 - pan : 32768, right = pan < 0 ? 32768 + pan : 32768;
             for (i = 0; i < DX_N; i++) {
@@ -5204,8 +5203,9 @@ static void say_bank(uint32_t b, const char *what)   /* "BANK 2 RECEIVED" */
 /* Supplements precede their base dumps. Keep only the latest candidate and
  * consume it on the next Yamaha bulk message, even if that message is bad. */
 static uint8_t pending_amem[AMEM_BYTES], pending_kind, pending_device;
-static uint8_t marked_bank, marked_device, bank_marker_pending;
-static uint32_t bank_marker_at;
+/* Without a Yamaha System Setup, keep the selected half per device.
+ * Zero means the panel's bank applies; other values are half + 1. */
+static uint8_t receive_half[16];
 static uint32_t pending_at;
 
 static void send_supplement(uint32_t bank, uint8_t format, const char *id, uint8_t device)
@@ -5408,7 +5408,7 @@ static void leave_performance_mode(void)
     ev_push(EV_SOSTENUTO, 0, 0);
     if (performance_playback & PERFORMANCE_DUAL)
         ev_push(EV_PANIC, 0, 0);
-    performance_playback = 0;
+    performance_playback &= 1u << PERFORMANCE_LAYER_SHIFT;
     performance_voice_pending = 0;
     /* The PCED-selected tuning belongs to the performance. */
     tuning_active = 0;
@@ -5429,10 +5429,13 @@ static int apply_performance_voice(void)
     if (!(performance[11] & 1u))
         ev_push(EV_SOSTENUTO, 0, 0);
     uint32_t mode = performance[0], second = performance[2];
+    uint32_t index = ((performance_playback >> PERFORMANCE_LAYER_SHIFT) & 1u) ^ 1u;
+    uint32_t i;
+    dual_layer_t *layer = &dual_layer[index];
     if (mode > 1u) {
         if (performance_playback & PERFORMANCE_DUAL)
             ev_push(EV_PANIC, 0, 0);
-        performance_playback = 0;
+        performance_playback &= 1u << PERFORMANCE_LAYER_SHIFT;
         performance_voice_pending = 0;
         apply_performance_tuning();
         return 0;
@@ -5441,9 +5444,6 @@ static int apply_performance_voice(void)
     if (volume > 99u) volume = 99u;
     if (mode == 1u) {
         uint32_t slot = yamaha_voice_slot(second, performance_pair), bank = slot / BANK_V, program = slot % BANK_V;
-        uint32_t i;
-        uint8_t index = dual_layer_index ^ 1u;
-        dual_layer_t *layer = &dual_layer[index];
         dx_unpack(bankv + slot * 128u, layer->voice);
         dx_sanitize(layer->voice);
         layer->has_amem = (bank_extra[bank].present >> program) & 1u;
@@ -5465,20 +5465,20 @@ static int apply_performance_voice(void)
                 layer->has_scaling = 1;
         }
         layer->detune = performance[6] & 7u;
-        layer->pan_mode = performance[20] & 3u;
-        layer->pan_range = performance[21] > 99u ? 99u : performance[21];
-        layer->pan_source = performance[22] & 3u;
-        for (i = 0; i < 4u; i++) {
-            layer->pan_rates[i] = performance[23u + i] > 99u ? 99u : performance[23u + i];
-            layer->pan_levels[i] = performance[27u + i] > 99u ? 99u : performance[27u + i];
-        }
         layer->tuning_mask = performance[5] & 3u;
-        RING_PUBLISH();
-        dual_layer_index = index;
+    }
+    layer->pan_mode = performance[20] & 3u;
+    layer->pan_range = performance[21] > 99u ? 99u : performance[21];
+    layer->pan_source = performance[22] & 3u;
+    for (i = 0; i < 4u; i++) {
+        layer->pan_rates[i] = performance[23u + i] > 99u ? 99u : performance[23u + i];
+        layer->pan_levels[i] = performance[27u + i] > 99u ? 99u : performance[27u + i];
     }
     if (mode == 1u || (performance_playback & PERFORMANCE_DUAL))
         ev_push(EV_PANIC, 0, 0);
-    performance_playback = PERFORMANCE_ACTIVE | (mode ? PERFORMANCE_DUAL : 0u) | (volume << 8) | shift;
+    RING_PUBLISH();
+    performance_playback = PERFORMANCE_ACTIVE | (mode ? PERFORMANCE_DUAL : 0u) |
+                           (index << PERFORMANCE_LAYER_SHIFT) | (volume << 8) | shift;
     performance_voice_pending = (uint16_t)(DX_NVOICES + yamaha_voice_slot(reference, performance_pair) + 1u);
     apply_performance_tuning();
     return 1;
@@ -5608,17 +5608,23 @@ static int app_sysex(const uint8_t *p, uint32_t n)
             return 0;
         b = (b & ~1u) | (system[sub == 2u ? SYCED_TX_HALF : SYCED_RX_HALF] & 1u);
     }
-    if (sub == 1u && n == 5u && p[2] == 0x19u && p[3] == 0x4du && p[4] <= 1u) {
-        marked_bank = (uint8_t)((sx_bank & ~1u) | p[4]);
-        marked_device = device;
-        bank_marker_at = fm1_ms;
-        bank_marker_pending = 1;
+    if (sub == 1u && n == 5u && p[2] == 0x19u && p[3] == 0x4du) {
+        if (p[4] <= 1u) {
+            if (companion_store.performance_present & 4u) {
+                if (companion_store.system[SYCED_RX_HALF] != p[4]) {
+                    companion_store.system[SYCED_RX_HALF] = p[4];
+                    companion_dirty = 1;
+                }
+            } else {
+                receive_half[device] = p[4] + 1u;
+            }
+        }
         return 1;
     }
-    if (bank_marker_pending && fm1_ms - bank_marker_at > 2000u)
-        bank_marker_pending = 0;
-    if (bank_marker_pending && marked_device == device)
-        b = marked_bank;
+    /* In the absence of a System Setup TX half, allow a librarian to
+     * select a bank for readback with the same command as before. */
+    if (!(companion_store.performance_present & 4u) && receive_half[device])
+        b = (b & ~1u) | (receive_half[device] - 1u);
     if (sub == 2u && n == 13u && p[2] == 0x7eu) {
         if (!memcmp(p + 3, "LM  MCRYC", 9u) || !memcmp(p + 3, "LM  FKSYC", 9u)) {
             ram4_bulk_send(device, p + 3, p[7] == 'F' ? 1u + (b & 1u) : 0u);
@@ -5666,8 +5672,6 @@ static int app_sysex(const uint8_t *p, uint32_t n)
         } else if (p[2] == 0x06u) {
             send_supplement(b, 0x06u, 0, device);
         } else if (p[2] == 0x09u) {
-            if (bank_marker_pending && marked_device == device)
-                bank_marker_pending = 0;
             bankmsg[2] = device;
             bankmsg[3] = 0x09u; bankmsg[4] = 0x20u; bankmsg[5] = 0;
             memcpy(bankmsg + 6, bankv + b * BANK_V * 128u, BANK_V * 128u);
@@ -5961,8 +5965,6 @@ static int app_sysex(const uint8_t *p, uint32_t n)
         return 1;
     }
     if (p[2] == 0x09u && p[3] == 0x20u && p[4] == 0x00u && n == 5u + BANK_V * 128u + 1u) {
-        if (bank_marker_pending && marked_device == device)
-            bank_marker_pending = 0;
         if (b >= CARTRIDGE_PAIR ? dx7ii_cartridge_protect : dx7ii_memory_protect)
             say("MEMORY PROTECTED");
         else if (dx_syx_sum(p + 5, BANK_V * 128u) != p[n - 1u])

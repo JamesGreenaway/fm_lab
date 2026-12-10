@@ -1,8 +1,8 @@
 diff --git a/emulator/core/src/cpu.rs b/emulator/core/src/cpu.rs
-index 171af20..378ebf1 100644
+index 171af20..70226d9 100644
 --- a/emulator/core/src/cpu.rs
 +++ b/emulator/core/src/cpu.rs
-@@ -686,9 +686,10 @@ impl Cpu {
+@@ -686,9 +686,14 @@ impl Cpu {
                  if h & 0xfff0 == 0xffc0 {
                      self.r[n] = value;
                      op = "mov_imm32";
@@ -10,13 +10,17 @@ index 171af20..378ebf1 100644
 +                } else if matches!(n, 0 | 11 | 12 | 13 | 14) {
                      self.sr[n] = value;
 -                    op = "stack_imm32";
-+                    if n == 11 { self.interrupts_enabled = value & 0x200 != 0; }
-+                    op = "special_imm32";
++                    if n == 11 {
++                        self.interrupts_enabled = value & 0x200 != 0;
++                        op = "icfg_imm32";
++                    } else {
++                        op = "stack_imm32";
++                    }
                  } else {
                      return Err(Fault::Unsupported { pc, word: h as u16 });
                  }
 diff --git a/emulator/core/src/decode.rs b/emulator/core/src/decode.rs
-index 183f039..bf43dd1 100644
+index 183f039..fbf578b 100644
 --- a/emulator/core/src/decode.rs
 +++ b/emulator/core/src/decode.rs
 @@ -409,7 +409,7 @@ fn wide(h: u32, x: u32) -> Wide {
@@ -46,11 +50,37 @@ index 183f039..bf43dd1 100644
          return Wide::MemoryMask;
      }
      if matches!(
+@@ -571,7 +571,7 @@ fn wide(h: u32, x: u32) -> Wide {
+     }
+     if matches!(
+         h,
+-        0xee50 | 0xee51 | 0xee52 | 0xee54 | 0xee55 | 0xee58 | 0xee5a
++        0xee50 | 0xee51 | 0xee52 | 0xee53 | 0xee54 | 0xee55 | 0xee58 | 0xee5a
+     ) {
+         return Wide::ByteExtended;
+     }
 diff --git a/emulator/core/src/extended.rs b/emulator/core/src/extended.rs
-index 5760516..2e4c508 100644
+index 5760516..b42e414 100644
 --- a/emulator/core/src/extended.rs
 +++ b/emulator/core/src/extended.rs
-@@ -379,7 +379,8 @@ pub(crate) fn execute(
+@@ -250,14 +250,8 @@ pub(crate) fn execute(
+                 }
+                 Wide::HalfwordExtended => {
+                     let store = x & 1 != 0;
+-                    let high = if store {
+-                        signed(h & 7, 3)
+-                    } else {
+-                        // Loads have a signed ten-bit displacement. Bit 2 selects
+-                        // value sign extension; bit 1 belongs to the address sign.
+-                        // Stock LVGL uses ED5B to load at r8-4 and write back r8.
+-                        signed(h & 3, 2)
+-                    };
++                    // Signed ten-bit displacement for both loads and stores.
++                    let high = signed(h & 3, 2);
+                     let offset = (high << 8) | (((x >> 8) & 15) << 4) as i32 | (x & 14) as i32;
+                     let addr = cpu.r[s].wrapping_add(offset as u32);
+                     mem = Some((
+@@ -379,7 +373,8 @@ pub(crate) fn execute(
                  }
                  Wide::DivideWide => {
                      let dividend = cpu.r[s] as u64 | ((cpu.r[s + 1] as u64) << 32);
@@ -60,7 +90,7 @@ index 5760516..2e4c508 100644
                          dividend.checked_div(cpu.r[c] as u64)
                      } else {
                          (dividend as i64)
-@@ -387,8 +388,8 @@ pub(crate) fn execute(
+@@ -387,8 +382,8 @@ pub(crate) fn execute(
                              .map(|n| n as u64)
                      }
                      .ok_or(Fault::Unsupported { pc, word: h as u16 })?;
@@ -71,7 +101,7 @@ index 5760516..2e4c508 100644
                      op = "divide_wide";
                  }
                  Wide::ShiftWideRegister => {
-@@ -467,7 +468,7 @@ pub(crate) fn execute(
+@@ -467,7 +462,7 @@ pub(crate) fn execute(
                      let addr = cpu.r[d] + (h & 31) * 4;
                      cpu.write(
                          addr,
@@ -80,7 +110,16 @@ index 5760516..2e4c508 100644
                      )?;
                      op = "memory_add";
                  }
-@@ -717,6 +718,7 @@ pub(crate) fn execute(
+@@ -691,6 +686,8 @@ pub(crate) fn execute(
+                     let mask = (1u32 << len) - 1;
+                     cpu.r[n] = if h & 0x10 == 0 {
+                         (cpu.r[n] & !(mask << pos)) | ((cpu.r[d] & mask) << pos)
++                    } else if x & 1 != 0 && len != 0 {
++                        signed(cpu.r[d] >> pos, len) as u32
+                     } else {
+                         (cpu.r[d] >> pos) & mask
+                     };
+@@ -717,6 +714,7 @@ pub(crate) fn execute(
                          addr,
                          match h & 0xc0 {
                              0 => old | value,
@@ -89,10 +128,26 @@ index 5760516..2e4c508 100644
                              _ => old & !value,
                          },
 diff --git a/emulator/core/src/wasmjit/mod.rs b/emulator/core/src/wasmjit/mod.rs
-index ed52c54..809ee3c 100644
+index ed52c54..d1c44e5 100644
 --- a/emulator/core/src/wasmjit/mod.rs
 +++ b/emulator/core/src/wasmjit/mod.rs
-@@ -1725,11 +1725,13 @@ fn wide_instruction(
+@@ -1623,12 +1623,9 @@ fn wide_instruction(
+         }
+         Wide::HalfwordExtended => {
+             let store = x & 1 != 0;
+-            let high = if store {
+-                signed(h & 7, 3)
+-            } else {
+-                signed(h & 3, 2)
+-            };
+-            let offset = (high << 8) | (((x >> 8) & 15) << 4) as i32 | (x & 14) as i32;
++            // Signed ten-bit displacement for both loads and stores.
++                let high = signed(h & 3, 2);
++                let offset = (high << 8) | (((x >> 8) & 15) << 4) as i32 | (x & 14) as i32;
+             mem(
+                 t,
+                 Mem {
+@@ -1725,11 +1722,13 @@ fn wide_instruction(
              t.load_at(0, 4, false, VALUE);
              t.body.get(VALUE);
              if matches!(decode.wide(h, x), Wide::MemoryAdd) {
@@ -107,3 +162,17 @@ index ed52c54..809ee3c 100644
                      0x80 => t.body.u32(value).op(I32_AND),
                      _ => t.body.u32(!value).op(I32_AND),
                  };
+@@ -1993,7 +1992,12 @@ fn wide_instruction(
+                 t.body.u32(mask).op(I32_AND).u32(pos).op(I32_SHL).op(I32_OR);
+             } else {
+                 t.r(d);
+-                t.body.u32(pos).op(I32_SHR_U).u32(mask).op(I32_AND);
++                t.body.u32(pos).op(I32_SHR_U);
++                if x & 1 != 0 && len != 0 {
++                    t.body.u32(32 - len).op(I32_SHL).u32(32 - len).op(I32_SHR_S);
++                } else {
++                    t.body.u32(mask).op(I32_AND);
++                }
+             }
+             t.body.set(VALUE);
+             t.set_r(n, VALUE);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use fm1_emu::{cpu::Cpu, firmware::Firmware, gpio::panel_contact};
-use std::{env, path::Path};
+use std::{env, fs, path::Path};
 
 fn window(cpu: &mut Cpu, label: &str, instructions: u64) -> f64 {
     cpu.bus.audio.samples.clear();
@@ -19,8 +19,61 @@ fn key(cpu: &mut Cpu, id: usize, down: bool) {
     cpu.bus.devices.gpio.press(column, row, down).unwrap();
 }
 
+fn write_bank(cpu: &mut Cpu, firmware: &Firmware, path: &str) {
+    let bank = fs::read(path).expect("read bank test fixture");
+    assert_eq!(bank.len(), 4104);
+    assert_eq!((bank[0], bank[bank.len() - 1]), (0xf0, 0xf7));
+    let body = &bank[1..bank.len() - 1];
+    let symbols = &firmware.symbols;
+    let data = symbols["sx_frame"];
+    let ready = symbols["sx_ready"];
+    assert_eq!(cpu.bus.read(ready, 1).unwrap(), 0);
+    // Publish a complete message at the receive mailbox so the actual guest
+    // service performs validation, erase and program against emulated NOR.
+    for (i, byte) in body.iter().enumerate() {
+        cpu.bus.write(data + i as u32, *byte as u32, 1).unwrap();
+    }
+    cpu.bus.write(symbols["sx_frame_len"], body.len() as u32, 4).unwrap();
+    cpu.bus.write(ready, 1, 1).unwrap();
+    for _ in 0..500 {
+        if cpu.bus.read(ready, 1).unwrap() == 0 {
+            break;
+        }
+        cpu.step_many(1_000_000).expect("execute flash write");
+    }
+    assert_eq!(cpu.bus.read(ready, 1).unwrap(), 0, "bank write timed out");
+    let message = cpu.bus.read(symbols["flash_msg"], 4).unwrap();
+    let status: Vec<_> = (0..48)
+        .map(|i| cpu.bus.read(message + i, 1).unwrap() as u8)
+        .take_while(|&byte| byte != 0)
+        .collect();
+    let status = String::from_utf8(status).unwrap();
+    println!("bank write status: {status}");
+    assert_eq!(status, "BANK 1 RECEIVED");
+
+    // Read bank 1 directly from the NOR model via its SPI registers. This
+    // distinguishes a successful status message from a correctly written bank.
+    const FLASH_CS: u32 = 0x500c0;
+    const SPI_DATA: u32 = 0x11c08;
+    const BANK_ADDRESS: u32 = 0x0fd000;
+    let port = cpu.bus.read(FLASH_CS, 4).unwrap();
+    cpu.bus.write(FLASH_CS, port & !1, 4).unwrap();
+    for byte in [0x03, BANK_ADDRESS >> 16, (BANK_ADDRESS >> 8) & 255, BANK_ADDRESS & 255] {
+        cpu.bus.write(SPI_DATA, byte, 4).unwrap();
+    }
+    let stored: Vec<_> = (0..16 + 4096).map(|_| {
+        cpu.bus.write(SPI_DATA, 0xff, 4).unwrap();
+        cpu.bus.read(SPI_DATA, 4).unwrap() as u8
+    }).collect();
+    cpu.bus.write(FLASH_CS, port | 1, 4).unwrap();
+    assert_eq!(&stored[..8], b"FMLB\x00\x10\x00\x00");
+    assert_eq!(&stored[16..], &bank[6..4102], "packed voice data in NOR");
+    println!("bank 1 NOR readback: 4096 voice bytes match");
+}
+
 fn main() {
-    let path = env::args().nth(1).unwrap();
+    let mut args = env::args().skip(1);
+    let path = args.next().expect("firmware path");
     let firmware = Firmware::load(Path::new(&path)).unwrap();
     let mut cpu = Cpu::new(firmware.bus().unwrap(), firmware.entry);
     cpu.r[0] = 0x01c7_fe08;
@@ -51,4 +104,7 @@ fn main() {
     }
     let settled = window(&mut cpu, "settled", 40_000_000);
     assert!(settled <= idle + 1.0, "audio must return to idle");
+    if let Some(bank) = args.next() {
+        write_bank(&mut cpu, &firmware, &bank);
+    }
 }

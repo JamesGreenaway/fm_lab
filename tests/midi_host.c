@@ -80,6 +80,33 @@ int main(void)
     CHECK(!midi_sustain && !midi_sostenuto, "performance pedals clear their own parts");
 
     reset();
+    {
+        uint8_t *performance = companion_store.performance_edit;
+        static const uint8_t velocity[] = {20, 110, 110};
+        memset(performance, 0, DX7II_PCED_BYTES);
+        performance[13] = 24;
+        performance[16] = performance[21] = 99;
+        performance[22] = 1;
+        memset(performance + 27, 50, 4);
+        performance_mode = 1;
+        CHECK(apply_performance_voice(), "Single performance is selected");
+        for (uint32_t pass = 0; pass < sizeof velocity; pass++) {
+            int32_t peak[2] = {0};
+            if (pass == 2u) leave_performance_mode();
+            send(0x90,60,velocity[pass]); audio(4);
+            memset(out, 0, sizeof out);
+            app_audio(out,256);
+            for (i = 0; i < 512; i++)
+                if (out[i] > peak[i & 1u]) peak[i & 1u] = out[i];
+            CHECK(peak[0] > 0 && peak[1] > 0, "Single performance test note is audible");
+            if (pass == 0u) CHECK(peak[0] > 2 * peak[1], "quiet notes pan left");
+            if (pass == 1u) CHECK(peak[1] > 2 * peak[0], "loud notes pan right");
+            if (pass == 2u) CHECK(peak[0] == peak[1], "leaving the performance restores centred playback");
+            send(0x80,60,0); audio(80);
+        }
+    }
+
+    reset();
     edit_has_amem = 1;
     memcpy(edit_amem, dx7ii_default_amem, sizeof edit_amem);
     edit_amem[6] = 1u << 4; patch_publish();
