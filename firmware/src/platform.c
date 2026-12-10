@@ -105,6 +105,12 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
 #define SETTINGS_AT 0x000FC000u                 /* one 4 KiB sector of Felucca's globals area */
 #define BANK_AT     0x000FD000u                 /* bank 0: the other two */
 #define BANK_HI_AT  0x000F6000u                 /* banks 1, 2, 3: two sectors each, up to SETTINGS_AT */
+/* Optional RAM4 data in the gap above OTA staging. The writer verifies
+ * ownership or erased flash before it can touch any of these sectors. */
+#define RAM4_TUNING_AT 0x000E5000u
+#define RAM4_SCALING_AT 0x000E9000u
+#define RAM4_PERFORMANCE_AT 0x000ED000u
+#define RAM4_END 0x000EE000u
 #define BANK_LO_AT  0x000EE000u                 /* banks 4, 5, 6, 7: likewise, up to BANK_HI_AT */
 #define BANK_SECTORS 2u
 #define BANK_N      8u
@@ -112,7 +118,7 @@ static volatile uint32_t fm1_ms;                /* milliseconds since power-on (
                       BANK_LO_AT + ((b) - 4u) * BANK_SECTORS * 0x1000u)
 #define FL_RANGE_OK(off, n) (FL_IN(off, n, FL_OTA_LO, FL_OTA_HI) || FL_IN(off, n, SETTINGS_AT, SETTINGS_AT + 0x1000u) || \
                              FL_IN(off, n, BANK_AT, BANK_AT + BANK_SECTORS * 0x1000u) || \
-                             FL_IN(off, n, BANK_LO_AT, SETTINGS_AT))
+                             FL_IN(off, n, BANK_LO_AT, SETTINGS_AT) || FL_IN(off, n, RAM4_TUNING_AT, RAM4_END))
 #include "fm1_flash.h"
 static uint8_t flash_ok;
 static int st_read(uint32_t off, void *dst, uint32_t n)
@@ -211,18 +217,38 @@ static int settings_load(void *p, uint32_t n)   /* 0: loaded; else p is untouche
     settings_loaded_length = h[1];
     return 0;
 }
-static int settings_save(const void *p, uint32_t n)   /* p in RAM, n <= 512 */
+/* Keep the original settings record readable at its original address.
+ * Both records are committed by writing the original settings header last. */
+#define SETTINGS_EXTRA_AT (SETTINGS_AT + 0x220u)
+#define SETTINGS_EXTRA_MAGIC 0x32495846u
+static int settings_load_extra(void *p, uint32_t n)
+{
+    uint32_t h[3];
+    if (!flash_ok || n > 0xde0u - sizeof h || st_read(SETTINGS_EXTRA_AT, h, sizeof h) ||
+        h[0] != SETTINGS_EXTRA_MAGIC || h[1] != n ||
+        st_read(SETTINGS_EXTRA_AT + sizeof h, p, n) || crc32(p, n) != h[2])
+        return -1;
+    return 0;
+}
+
+static int settings_save_extra(const void *p, uint32_t n, const void *extra, uint32_t extra_n)
 {
     uint32_t h[3] = {SETTINGS_MAGIC, n, 0}, took;
     int rc;
-    if (!flash_ok || n > 512u)
+    if (!flash_ok || n > 512u || extra_n > 0xde0u - sizeof h)
         return -1;
     h[2] = crc32(p, n);
     if ((rc = fl_erase4k(SETTINGS_AT, &took)) != 0)
         return rc;
     if ((rc = fl_write(SETTINGS_AT + sizeof h, p, n)) != 0)
         return rc;
-    return fl_write(SETTINGS_AT, (const uint8_t *)h, sizeof h);   /* the header last: a cut save stays invalid */
+    if (extra_n) {
+        uint32_t tail[3] = {SETTINGS_EXTRA_MAGIC, extra_n, crc32(extra, extra_n)};
+        if ((rc = fl_write(SETTINGS_EXTRA_AT + sizeof tail, extra, extra_n)) != 0 ||
+            (rc = fl_write(SETTINGS_EXTRA_AT, (const uint8_t *)tail, sizeof tail)) != 0)
+            return rc;
+    }
+    return fl_write(SETTINGS_AT, (const uint8_t *)h, sizeof h);
 }
 
 /* ---- the voice banks: the same header, each in its own two sectors. The payload is whatever the
@@ -230,23 +256,48 @@ static int settings_save(const void *p, uint32_t n)   /* p in RAM, n <= 512 */
  * write one when nothing is playing. A cut write leaves no valid header and that bank reads as empty,
  * which is the right way round -- a half-written bank must never look like a good one. */
 #define BANK_MAGIC 0x424C4D46u                  /* "FMLB" */
-static int bank_read(uint32_t b, void *p, uint32_t n)   /* 0: read and checked; else p holds nothing worth having */
+#define DX7II_BANK_MAGIC 0x49493744u            /* "D7II" */
+static int bank_read(uint32_t b, void *p, uint32_t n, void *extra, uint32_t extra_n)   /* 0: read and checked; else p holds nothing worth having */
 {
     uint32_t h[3], at = BANK_ADDR(b);
-    if (!flash_ok || b >= BANK_N || n > BANK_SECTORS * 0x1000u - 16u || st_read(at, h, sizeof h) ||
+    if (!flash_ok || b >= BANK_N || n + (extra_n ? extra_n + 8u : 0u) > BANK_SECTORS * 0x1000u - 16u || st_read(at, h, sizeof h) ||
         h[0] != BANK_MAGIC || h[1] != n)
         return -1;
     if (st_read(at + 16u, p, n))
         return -1;
     if (crc32(p, n) != h[2])
         return -1;
+    if (extra_n) {
+        uint32_t tail[2];
+        if (st_read(at + 16u + n, tail, sizeof tail) || tail[0] != DX7II_BANK_MAGIC ||
+            st_read(at + 16u + n + sizeof tail, extra, extra_n) || crc32(extra, extra_n) != tail[1])
+            memset(extra, 0, extra_n);
+    }
     return 0;
 }
-static int bank_write(uint32_t b, const void *p, uint32_t n)
+/* Separate scaling trailer after the fixed-size AMEM extension. The
+ * legacy voice and AMEM headers keep their original read lengths and CRCs. */
+#define BANK_SCALING_AT (16u + 4096u + 8u + 1124u)
+#define BANK_SCALING_MAGIC 0x534b4644u
+static int bank_read_scaling(uint32_t b, void *p, uint32_t n)
+{
+    uint32_t base[2], h[3], at = BANK_ADDR(b);
+    if (!flash_ok || b >= BANK_N || n > BANK_SECTORS * 0x1000u - BANK_SCALING_AT - sizeof h ||
+        st_read(at, base, sizeof base) || base[0] != BANK_MAGIC || base[1] != 4096u ||
+        st_read(at + BANK_SCALING_AT, h, sizeof h) || h[0] != BANK_SCALING_MAGIC || h[1] != n ||
+        st_read(at + BANK_SCALING_AT + sizeof h, p, n) || crc32(p, n) != h[2])
+        return -1;
+    return 0;
+}
+static int bank_write(uint32_t b, const void *p, uint32_t n, const void *extra, uint32_t extra_n,
+                      const void *scaling, uint32_t scaling_n)
 {
     uint32_t h[3] = {BANK_MAGIC, n, 0}, took, s, at = BANK_ADDR(b);
     int rc;
-    if (!flash_ok || b >= BANK_N || n > BANK_SECTORS * 0x1000u - 16u)
+    if (!flash_ok || b >= BANK_N || n + (extra_n ? extra_n + 8u : 0u) > BANK_SECTORS * 0x1000u - 16u)
+        return -1;
+    if (scaling_n && (n != 4096u || extra_n > 1124u ||
+        scaling_n > BANK_SECTORS * 0x1000u - BANK_SCALING_AT - 12u))
         return -1;
     h[2] = crc32(p, n);
     for (s = 0; s < BANK_SECTORS; s++)
@@ -254,7 +305,70 @@ static int bank_write(uint32_t b, const void *p, uint32_t n)
             return rc;
     if ((rc = fl_write(at + 16u, p, n)) != 0)
         return rc;
+    if (extra_n) {
+        uint32_t tail[2] = {DX7II_BANK_MAGIC, crc32(extra, extra_n)};
+        if ((rc = fl_write(at + 16u + n + sizeof tail, extra, extra_n)) != 0 ||
+            (rc = fl_write(at + 16u + n, (const uint8_t *)tail, sizeof tail)) != 0)
+            return rc;
+    }
+    if (scaling_n) {
+        uint32_t tail[3] = {BANK_SCALING_MAGIC, scaling_n, crc32(scaling, scaling_n)};
+        if ((rc = fl_write(at + BANK_SCALING_AT + sizeof tail, scaling, scaling_n)) != 0 ||
+            (rc = fl_write(at + BANK_SCALING_AT, (const uint8_t *)tail, sizeof tail)) != 0)
+            return rc;
+    }
     return fl_write(at, (const uint8_t *)h, sizeof h);
+}
+
+/* A RAM4 record has a unique owner word, size, CRC and final commit word.
+ * Unknown data in this area may belong to another firmware. */
+#define RAM4_MAGIC 0x34584d46u
+#define RAM4_COMMIT 0x344b4f46u
+static uint32_t ram4_address(uint32_t kind)
+{
+    return kind == 0u ? RAM4_TUNING_AT : kind == 3u ? RAM4_PERFORMANCE_AT :
+           RAM4_SCALING_AT + (kind - 1u) * 0x2000u;
+}
+
+static uint32_t ram4_capacity(uint32_t kind)
+{
+    return kind == 0u ? 0x4000u : kind == 3u ? 0x1000u : 0x2000u;
+}
+
+static int ram4_read(uint32_t kind, void *data, uint32_t n)
+{
+    uint32_t h[4], at = ram4_address(kind);
+    if (!flash_ok || kind > 3u || n > ram4_capacity(kind) - sizeof h ||
+        st_read(at, h, sizeof h) || h[0] != RAM4_MAGIC || h[1] != n || h[3] != RAM4_COMMIT ||
+        st_read(at + sizeof h, data, n) || crc32(data, n) != h[2])
+        return -1;
+    return 0;
+}
+
+static int ram4_write(uint32_t kind, const void *data, uint32_t n)
+{
+    uint32_t h[4] = {RAM4_MAGIC, n, 0, RAM4_COMMIT}, owner, took, i, j, at = ram4_address(kind);
+    uint32_t capacity = ram4_capacity(kind), erased[64];
+    if (!flash_ok || kind > 3u || n > capacity - sizeof h || st_read(at, &owner, sizeof owner))
+        return -1;
+    if (owner != RAM4_MAGIC) {
+        for (i = 0; i < capacity; i += sizeof erased) {
+            if (st_read(at + i, erased, sizeof erased))
+                return -1;
+            for (j = 0; j < sizeof erased / sizeof erased[0]; j++)
+                if (erased[j] != 0xffffffffu)
+                    return -2;
+        }
+    }
+    h[2] = crc32(data, n);
+    for (i = 0; i < capacity; i += 4096u)
+        if (fl_erase4k(at + i, &took))
+            return -1;
+    if (fl_write(at, (const uint8_t *)h, 12u) ||
+        fl_write(at + sizeof h, data, n) ||
+        fl_write(at + 12u, (const uint8_t *)(h + 3), 4u))
+        return -1;
+    return 0;
 }
 
 /* ---- MIDI in: 4-byte USB-MIDI packets, cable 0 from USB and the 3.5 mm jack alike; out: USB only */

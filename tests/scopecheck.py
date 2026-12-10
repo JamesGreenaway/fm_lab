@@ -6,8 +6,7 @@
 
 The trace is the white in the plot, read as one height per column. A sine on middle C has to come
 out as two cycles that start on the way up through zero and fill most of the height; two pictures a
-tick apart have to be the same, which is what the trigger is for; a SQUARE has to jump across the
-middle rather than pass through it (its tops lean, because the output's DC blocker is a high pass); and nothing playing is a flat line on the middle.
+tick apart have to be the same, which is what the trigger is for.
 """
 import sys, os
 
@@ -15,7 +14,6 @@ D = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "hos
 Y0, H = 64, 136
 MID = Y0 + H // 2
 HALF = H // 2 - 16
-TEAL = (106, 202, 164)
 bad = 0
 
 
@@ -71,15 +69,10 @@ def near_zero(t):
     return sum(1 for v in t if abs(v) < HALF * 0.3)
 
 
-q = trace(3000)
-ok("a SQUARE jumps across the middle rather than passing through it",
-   near_zero(q) <= 8 and near_zero(s) > 30,
-   "%d columns near the middle, against the sine's %d" % (near_zero(q), near_zero(s)))
-
 f = trace(4000)
-ok("a tap of FX leaves the wave on screen", near_zero(f) <= 8, "%d columns near the middle" % near_zero(f))
+ok("a tap of FX leaves the wave on screen", near_zero(f) > 30, "%d columns near the middle" % near_zero(f))
 b = trace(4400)
-ok("..and so does HOME, taking the focus off", near_zero(b) <= 8, "%d columns near the middle" % near_zero(b))
+ok("..and so does HOME, taking the focus off", near_zero(b) > 30, "%d columns near the middle" % near_zero(b))
 ok("HOME once more is the diagram", band(5000) != band(4400) and band(5000) != band(1500))
 
 

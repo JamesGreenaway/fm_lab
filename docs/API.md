@@ -172,7 +172,8 @@ only one frame is held at a time: a second arriving before the main loop takes t
 
 ```c
 static int settings_load(void *p, uint32_t n);         /* 0 = loaded; else *p is left alone */
-static int settings_save(const void *p, uint32_t n);   /* 0 = saved */
+static int settings_load_extra(void *p, uint32_t n);
+static int settings_save_extra(const void *p, uint32_t n, const void *extra, uint32_t extra_n);
 ```
 
 Up to 256 bytes, kept with their length and a CRC32 in one 4 KiB flash sector (`SETTINGS_AT`, 0xFC000). A

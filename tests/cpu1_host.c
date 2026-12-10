@@ -87,7 +87,6 @@ int main(void)
                 for (i = 0; i < 6u; i++) {
                     patch[21u*i+16u] = 70;
                     patch[21u*i+18u] = i+1u;
-                    patch[DX_WAVE+i] = (alg+i)%8u;
                 }
                 for (i = 0; i < count; i++) dx_init(&reference[i],patch,48u+i,100);
                 memcpy(candidate,reference,sizeof candidate);

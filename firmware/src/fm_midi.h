@@ -15,7 +15,7 @@ static const char *const mi_group_names[] = {
 };
 /* First byte is the count; destination IDs retain their stored MIDI meaning. */
 static const uint8_t mi_groups[][8] = {
-    {6,0,1,2,3,4,5}, {5,6,7,8,31,51},
+    {6,0,1,2,3,4,5}, {3,8,31,51},
     {3,13,19,25}, {3,14,20,26}, {3,15,21,27},
     {3,16,22,28}, {3,17,23,29}, {3,18,24,30},
     {3,32,33,34}, {4,35,36,37,38},

@@ -117,6 +117,27 @@ static int settings_save(const void *p, uint32_t n)
     return 0;
 }
 
+static uint8_t host_settings_extra[0xde0u];
+static uint32_t host_settings_extra_length;
+
+static int settings_load_extra(void *p, uint32_t n)
+{
+    if (n != host_settings_extra_length)
+        return -1;
+    memcpy(p, host_settings_extra, n);
+    return 0;
+}
+
+static int settings_save_extra(const void *p, uint32_t n, const void *extra, uint32_t extra_n)
+{
+    if (extra_n > sizeof host_settings_extra || settings_save(p, n))
+        return -1;
+    if (extra_n)
+        memcpy(host_settings_extra, extra, extra_n);
+    host_settings_extra_length = extra_n;
+    return 0;
+}
+
 static uint8_t mq[64][3];
 static uint32_t mq_w, mq_r;
 static int midi_get(uint8_t *st, uint8_t *d1, uint8_t *d2)
@@ -230,7 +251,7 @@ static void bank_path(char *out, uint32_t max, uint32_t b)   /* bank 0 is -bank.
         snprintf(suf, sizeof suf, "-bank.bin");
     host_path(out, max, suf);
 }
-static int bank_read(uint32_t b, void *p, uint32_t n)
+static int bank_read(uint32_t b, void *p, uint32_t n, void *extra, uint32_t extra_n)
 {
     char name[512];
     FILE *f;
@@ -239,21 +260,69 @@ static int bank_read(uint32_t b, void *p, uint32_t n)
     bank_path(name, sizeof name, b);
     if (!(f = fopen(name, "rb"))) return -1;
     got = fread(p, 1, n, f);
+    if (extra_n && fread(extra, 1, extra_n, f) != extra_n)
+        memset(extra, 0, extra_n);
     fclose(f);
     return got == n ? 0 : -1;
 }
-static int bank_write(uint32_t b, const void *p, uint32_t n)
+static int bank_read_scaling(uint32_t b, void *p, uint32_t n)
+{
+    char name[512];
+    FILE *f;
+    int ok;
+    if (b >= 8u) return -1;
+    bank_path(name, sizeof name, b);
+    if (!(f = fopen(name, "rb"))) return -1;
+    ok = !fseek(f, 4096 + 1124, SEEK_SET) && fread(p, 1, n, f) == n;
+    fclose(f);
+    return ok ? 0 : -1;
+}
+static int bank_write(uint32_t b, const void *p, uint32_t n, const void *extra, uint32_t extra_n,
+                      const void *scaling, uint32_t scaling_n)
 {
     char name[512];
     FILE *f;
     if (b >= 8u) return -1;
     bank_path(name, sizeof name, b);
     if (!(f = fopen(name, "wb"))) { perror(name); return -1; }
-    fwrite(p, 1, n, f);
-    fclose(f);
+    if (fwrite(p, 1, n, f) != n || (extra_n && fwrite(extra, 1, extra_n, f) != extra_n)) {
+        fclose(f);
+        return -1;
+    }
+    if (scaling_n && (fseek(f, 4096 + 1124, SEEK_SET) || fwrite(scaling, 1, scaling_n, f) != scaling_n)) {
+        fclose(f);
+        return -1;
+    }
+    if (fclose(f))
+        return -1;
     printf("%6u ms  bank written (%u B) -> %s\n", fm1_ms, n, name);
     return 0;
 }
+static int ram4_read(uint32_t kind, void *p, uint32_t n)
+{
+    char name[512], suffix[24];
+    FILE *f;
+    size_t got;
+    snprintf(suffix, sizeof suffix, "-ram4-%u.bin", kind);
+    host_path(name, sizeof name, suffix);
+    if (!(f = fopen(name, "rb"))) return -1;
+    got = fread(p, 1, n, f);
+    fclose(f);
+    return got == n ? 0 : -1;
+}
+
+static int ram4_write(uint32_t kind, const void *p, uint32_t n)
+{
+    char name[512], suffix[24];
+    FILE *f;
+    size_t written;
+    snprintf(suffix, sizeof suffix, "-ram4-%u.bin", kind);
+    host_path(name, sizeof name, suffix);
+    if (!(f = fopen(name, "wb"))) return -1;
+    written = fwrite(p, 1, n, f);
+    return fclose(f) || written != n ? -1 : 0;
+}
+
 static int sysex_send(const uint8_t *p, uint32_t n)      /* everything sent, in order, into one file */
 {
     char name[512];

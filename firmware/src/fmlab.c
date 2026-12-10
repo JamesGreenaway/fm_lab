@@ -5,7 +5,7 @@
  * 32 algorithms, six operators with their envelopes, the pitch envelope and the LFO. This file is the
  * instrument around it. platform.c underneath is Dinghy's, untouched.
  *
- *   keys         play, 8 voices; the notes go out over USB-MIDI too
+ *   keys         play, 16 voices; the notes go out over USB-MIDI too
  *   OCT- OCT+    the octave (kept in flash)
  *   PRESETS      the voice
  *   MASTER       the volume (platform.c)
@@ -79,8 +79,9 @@
 #include "spectrum.h"
 #include <stddef.h>
 
-#define NV 8u                                   /* voices (RAM: 428 B each) */
+#define NV 16u                                  /* DX7II voice pool */
 #ifdef FM_CPU1
+#define FM_RENDER_VOICES NV
 #include "fm_cpu1.c"
 #endif
 
@@ -117,8 +118,194 @@ static uint16_t other_voice;
  * shown as U1-01 .. U8-32. */
 #define BANK_V 32u                              /* voices in a bank: a DX7 bulk dump */
 #define NBANK 8u
+#define CARTRIDGE_PAIR (NBANK - 2u)
 #define NUSER (NBANK * BANK_V)
 #define NVOICE (DX_NVOICES + NUSER)
+
+#include "dx7ii.h"
+#define AMEM_BYTES (BANK_V * DX7II_AMEM)
+
+static struct {
+    uint32_t present;
+    uint8_t amem[AMEM_BYTES];
+} bank_extra[NBANK];
+typedef struct {
+    uint8_t voice[DX_VSZ], amem[DX7II_AMEM], has_amem;
+    uint8_t balance, tuning_mask, has_scaling, detune, pan_mode, pan_range, pan_source;
+    uint8_t scaling[246], pan_rates[4], pan_levels[4];
+} dual_layer_t;
+static dual_layer_t dual_layer[2];
+static volatile uint8_t dual_layer_index;
+#define PERFORMANCE_ACTIVE 0x10000u
+#define PERFORMANCE_DUAL 0x20000u
+
+static uint8_t edit_amem[DX7II_AMEM];
+static uint8_t audio_amem[2][DX7II_AMEM];
+static uint8_t edit_has_amem, other_has_amem;
+static uint8_t other_amem[DX7II_AMEM];
+/* 0xff leaves the original FM Lab bend range in control. */
+static struct { uint8_t range, step, peg_shift, peg_vel, peg_rates, bend_mode, mono; } patch_perf[2] = {{0xffu}, {0xffu}};
+
+/* Yamaha MCRYE/MCRYM carries 128 absolute pitches in 1/1024-octave units.
+ * Publish an entire table at once, just like the two voice edit buffers. */
+#define DX7II_TUNING_BYTES 256u
+static uint8_t tuning_data[2][DX7II_TUNING_BYTES];
+static uint8_t tuning_id[10];
+#define DX7II_FKS_BYTES 492u
+#define BANK_FKS_SLOTS 11u
+#define BANK_FKS_RECORD 252u
+#define BANK_FKS_BYTES (BANK_FKS_SLOTS * BANK_FKS_RECORD)
+static uint8_t fks_data[2][DX7II_FKS_BYTES], fks_id[10];
+static uint8_t other_fks[DX7II_FKS_BYTES], other_fks_id[10], other_fks_active;
+static volatile uint8_t fks_active, fks_index;
+static volatile uint8_t tuning_active, tuning_index;
+static uint8_t companion_dirty;
+static volatile int32_t master_tune_q24;
+static uint8_t dx7ii_memory_protect, dx7ii_cartridge_protect;
+static uint8_t internal_bank_pair;
+static uint8_t performance_mode, performance_pair;
+static uint16_t performance_voice_pending;
+static volatile uint32_t yamaha_slider_routes;
+static volatile uint8_t yamaha_midi_control_a = 13u, yamaha_midi_control_b = 13u;
+typedef struct {
+    uint8_t value[129];
+    uint32_t active[5];
+    int32_t bend;
+} part_midi_t;
+static part_midi_t part_b_input, part_b_published[2];
+static volatile uint8_t part_b_index;
+static uint8_t slider_portamento = 0xffu, slider_volume = 0xffu;
+static uint8_t slider_ams[6];
+static volatile uint32_t performance_playback; /* active bit, transpose, total volume */
+#define DX7II_PCED_BYTES 51u
+#define DX7II_PERFORMANCES 32u
+#define DX7II_PMEM_BYTES (DX7II_PERFORMANCES * DX7II_PCED_BYTES)
+#define DX7II_SYSTEM_BYTES 85u
+#define SYCED_MIDI_TX 0u
+#define SYCED_MIDI_TX_ENABLED 1u
+#define SYCED_MIDI_RX_A 2u
+#define SYCED_MIDI_RX_B 3u
+#define SYCED_OMNI 4u
+#define SYCED_MIDI_CONTROL_A 5u
+#define SYCED_CS1_CC 7u
+#define SYCED_CS2_CC 8u
+#define SYCED_KEY_PARITY 9u
+#define SYCED_PC_TX_MODE 10u
+#define SYCED_LOCAL 11u
+#define SYCED_TX_HALF 12u
+#define SYCED_RX_HALF 13u
+#define SYCED_DEVICE 14u
+#define SYCED_EXCLUSIVE 15u
+#define SYCED_MASTER_TUNE 20u
+#define SYCED_PROGRAM_MAP 21u
+typedef struct {
+    uint8_t tuning_present, fks_present, performance_present;
+    uint8_t tuning_name[10], fks_name[10];
+    uint8_t tuning[DX7II_TUNING_BYTES], fks[DX7II_FKS_BYTES];
+    uint8_t performance_edit[DX7II_PCED_BYTES], performance_memory[DX7II_PMEM_BYTES];
+    uint8_t system[DX7II_SYSTEM_BYTES], system_id[10];
+    uint8_t tuning_memory_mask;
+    uint8_t tuning_memory[2][DX7II_TUNING_BYTES];
+} companion_store_t;
+static companion_store_t companion_store;
+
+static int yamaha_system_loaded(void)
+{
+    return (companion_store.performance_present & 4u) != 0;
+}
+
+static int midi_local_enabled(void)
+{
+    return !yamaha_system_loaded() || companion_store.system[SYCED_LOCAL] != 0;
+}
+
+static int midi_tx_enabled(void)
+{
+    return !yamaha_system_loaded() || companion_store.system[SYCED_MIDI_TX_ENABLED] != 0;
+}
+
+static void publish_yamaha_controls(void)
+{
+    const uint8_t *system = companion_store.system, *performance = companion_store.performance_edit;
+    uint32_t cc1 = 13u, cc2 = 14u, routes = 0;
+    uint32_t mc = yamaha_system_loaded() ? system[SYCED_MIDI_CONTROL_A] : 13u;
+    yamaha_midi_control_a = (uint8_t)(mc >= 9u && mc <= 31u ? mc : 13u);
+    mc = yamaha_system_loaded() ? system[SYCED_MIDI_CONTROL_A + 1u] : 13u;
+    yamaha_midi_control_b = (uint8_t)(mc >= 9u && mc <= 31u ? mc : 13u);
+    if (yamaha_system_loaded()) {
+        cc1 = system[SYCED_CS1_CC];
+        cc2 = system[SYCED_CS2_CC];
+    }
+    if (performance_mode) {
+        if ((performance[19] & 1u) && cc1 >= 9u && cc1 <= 31u)
+            routes = performance[17] | (cc1 << 8);
+        if ((performance[19] & 4u) && cc2 >= 9u && cc2 <= 31u)
+            routes |= ((uint32_t)performance[18] << 16) | (cc2 << 24);
+        /* FC1-as-CS1 also works without a numbered external CS1. */
+        if ((performance[19] & 1u) && !(routes & 255u))
+            routes |= performance[17];
+    }
+    yamaha_slider_routes = routes;
+}
+
+/* Use the same 0.78 cents per SYCED step as Texed. Keep the signed pitch
+ * offset independent of any per-note bend gating or tuning-table offset. */
+static void set_master_tune(uint8_t value)
+{
+    master_tune_q24 = ((int32_t)value - 64) * 10905;
+}
+
+static void save_companion_state(void)
+{
+    companion_store.tuning_present = tuning_active;
+    companion_store.fks_present = fks_active;
+    memcpy(companion_store.tuning_name, tuning_id, sizeof tuning_id);
+    memcpy(companion_store.fks_name, fks_id, sizeof fks_id);
+    memcpy(companion_store.tuning, tuning_data[tuning_index], DX7II_TUNING_BYTES);
+    memcpy(companion_store.fks, fks_data[fks_index], DX7II_FKS_BYTES);
+}
+
+static void load_companion_state(void)
+{
+    memset(&companion_store, 0, sizeof companion_store);
+    if (settings_load_extra(&companion_store, sizeof companion_store)) {
+        memset(&companion_store, 0, sizeof companion_store);
+        if (settings_load_extra(&companion_store, offsetof(companion_store_t, tuning_memory_mask))) {
+            memset(&companion_store, 0, sizeof companion_store);
+            return;
+        }
+    }
+    if (companion_store.tuning_present == 1u) {
+        memcpy(tuning_id, companion_store.tuning_name, sizeof tuning_id);
+        memcpy(tuning_data[0], companion_store.tuning, DX7II_TUNING_BYTES);
+        RING_PUBLISH();
+        tuning_index = 0;
+        tuning_active = 1;
+    }
+    if (companion_store.performance_present & 4u) {
+        set_master_tune(companion_store.system[SYCED_MASTER_TUNE]);
+        publish_yamaha_controls();
+    }
+    if (companion_store.fks_present == 1u) {
+        memcpy(fks_id, companion_store.fks_name, sizeof fks_id);
+        memcpy(fks_data[0], companion_store.fks, DX7II_FKS_BYTES);
+        RING_PUBLISH();
+        fks_index = 0;
+        fks_active = 1;
+    }
+}
+
+static int32_t tuning_offset(uint32_t note)
+{
+    uint32_t offset = note * 2u;
+    const uint8_t *table;
+    uint32_t units;
+    if (!tuning_active)
+        return 0;
+    table = tuning_data[tuning_index];
+    units = ((uint32_t)table[offset] << 7) | table[offset + 1u];
+    return (int32_t)(units * 16384u) - (int32_t)(note * 16777216u / 12u);
+}
 
 static uint8_t bankv[NUSER * 128u];             /* the eight banks, one after the other: 32 KiB */
 static uint8_t bankmsg[6u + BANK_V * 128u + 2u];  /* F0 43 00 09 20 00 <4096> sum F7: one bank, going out */
@@ -145,22 +332,113 @@ static void bank_init(void)
     dx_init_voice(u);
     for (b = 0; b < NBANK; b++) {
         uint8_t *p = bankv + b * BANK_V * 128u;
-        if (bank_read(b, p, BANK_V * 128u) == 0)
+        if (bank_read(b, p, BANK_V * 128u, &bank_extra[b], sizeof bank_extra[b]) == 0)
             continue;
         for (i = 0; i < BANK_V; i++)            /* no bank yet, or a cut write: 32 sine waves */
             dx_pack(u, p + i * 128u);
     }
 }
 
-static int bank_put(uint32_t b)                 /* one bank, RAM to flash. 0: written */
+/* Reuse the SysEx transmit scratch while reading or writing one bank.
+ * Each record has a four-byte voice mask, 246 decoded bytes and padding. */
+static uint8_t *bank_scaling(uint32_t bank)
 {
-    return bank_write(b, bankv + b * BANK_V * 128u, BANK_V * 128u);
+    uint8_t *data = bankmsg + 6u;
+    if (bank_read_scaling(bank, data, BANK_FKS_BYTES))
+        memset(data, 0, BANK_FKS_BYTES);
+    return data;
 }
 
-static int bank_store(uint32_t slot, const uint8_t *u)   /* 0: written */
+static int scaling_record_used(const uint8_t *record)
 {
+    return record[0] || record[1] || record[2] || record[3];
+}
+
+static int bank_put(uint32_t b, const uint8_t *scaling)
+{
+    uint32_t count = 0, i;
+    if (scaling)
+        for (i = 0; i < BANK_FKS_SLOTS; i++)
+            count += scaling_record_used(scaling + i * BANK_FKS_RECORD);
+    return bank_write(b, bankv + b * BANK_V * 128u, BANK_V * 128u,
+                      &bank_extra[b], bank_extra[b].present ? sizeof bank_extra[b] : 0u,
+                      scaling, count ? BANK_FKS_BYTES : 0u);
+}
+
+static int bank_store(uint32_t slot, const uint8_t *u)
+{
+    uint32_t b = slot / BANK_V, i = slot % BANK_V, mask = 1u << i, j;
+    uint8_t *data = bank_scaling(b), *record = 0, *unused = 0, *match = 0;
+    uint8_t decoded[DX7II_FKS_BYTES / 2u], byte = (uint8_t)(i / 8u), bit = (uint8_t)(1u << (i % 8u));
+    int keep_scaling = fks_active && edit_has_amem && (edit_amem[0] & 63u);
+    if (keep_scaling) {
+        const uint8_t *encoded = fks_data[fks_index];
+        for (j = 0; j < sizeof decoded; j++)
+            decoded[j] = (uint8_t)(((encoded[2u * j] - 0x30u) << 4) |
+                                    (encoded[2u * j + 1u] - 0x30u));
+    }
+    for (j = 0; j < BANK_FKS_SLOTS; j++) {
+        uint8_t *candidate = data + j * BANK_FKS_RECORD;
+        if (candidate[byte] & bit) record = candidate;
+        if (!scaling_record_used(candidate)) {
+            if (!unused) unused = candidate;
+        } else if (keep_scaling && !memcmp(candidate + 4u, decoded, sizeof decoded))
+            match = candidate;
+    }
+    if (record) {
+        record[byte] &= (uint8_t)~bit;
+        if (!scaling_record_used(record))
+            unused = record;
+    }
+    if (keep_scaling) {
+        if (!match) {
+            if (!unused)
+                return -2;
+            match = unused;
+            memcpy(match + 4u, decoded, sizeof decoded);
+            match[BANK_FKS_RECORD - 2u] = match[BANK_FKS_RECORD - 1u] = 0;
+        }
+        match[byte] |= bit;
+    }
     dx_pack(u, bankv + slot * 128u);
-    return bank_put(slot / BANK_V);
+    if (edit_has_amem) {
+        bank_extra[b].present |= mask;
+        memcpy(bank_extra[b].amem + i * DX7II_AMEM, edit_amem, DX7II_AMEM);
+    } else
+        bank_extra[b].present &= ~mask;
+    return bank_put(b, data);
+}
+
+static int ram4_scaling_at(uint32_t half, uint32_t slot, uint8_t *table);
+
+static void publish_scaling_table(const uint8_t *table)
+{
+    uint32_t j;
+    uint8_t index = fks_index ^ 1u;
+    for (j = 0; j < DX7II_FKS_BYTES / 2u; j++) {
+        fks_data[index][2u * j] = 0x30u + (table[j] >> 4);
+        fks_data[index][2u * j + 1u] = 0x30u + (table[j] & 15u);
+    }
+    memcpy(fks_id, "LM  FKSYE ", sizeof fks_id);
+    RING_PUBLISH();
+    fks_index = index;
+    fks_active = 1;
+}
+
+static void recall_voice_scaling(uint32_t bank, uint32_t slot)
+{
+    const uint8_t *data = bank_scaling(bank);
+    uint32_t i;
+    uint8_t cartridge[246];
+    for (i = 0; i < BANK_FKS_SLOTS; i++) {
+        const uint8_t *record = data + i * BANK_FKS_RECORD;
+        if (record[slot / 8u] & (1u << (slot % 8u))) {
+            publish_scaling_table(record + 4u);
+            return;
+        }
+    }
+    if (!ram4_scaling_at(bank & 1u, slot, cartridge))
+        publish_scaling_table(cartridge);
 }
 
 /* a slot as the screen says it: U, its bank, a dash, its place in the bank -- U1-01 .. U8-32 */
@@ -252,15 +530,15 @@ static uint32_t name_sum(void)                  /* enough of the name to notice 
 }
 
 /* ---- main loop -> audio ISR: a single-producer ring of note events */
-enum { EV_ON = 1, EV_OFF, EV_PATCH, EV_MONO, EV_PANIC, EV_SUSTAIN, EV_RELEASE_ALL, EV_SILENCE };
-typedef struct { uint8_t kind, note, vel; } ev_t;
+enum { EV_ON = 1, EV_OFF, EV_PATCH, EV_MONO, EV_PANIC, EV_SUSTAIN, EV_RELEASE_ALL, EV_SILENCE, EV_SOSTENUTO };
+typedef struct { uint8_t kind, note, vel, parts; } ev_t;
 #define EVQ 32u
 static ev_t evq[EVQ];
 static volatile uint32_t ev_w, ev_r, ev_overflow;
 static void say(const char *text);
-static uint32_t midi_sustain, midi_silence;
+static uint32_t midi_sustain, midi_sostenuto, midi_silence;
 
-static void ev_push(uint32_t kind, uint32_t note, uint32_t vel)
+static void ev_push_parts(uint32_t kind, uint32_t note, uint32_t vel, uint32_t parts)
 {
     uint32_t w = ev_w;
     if (ev_overflow || w - ev_r >= EVQ) {
@@ -273,15 +551,48 @@ static void ev_push(uint32_t kind, uint32_t note, uint32_t vel)
     evq[w % EVQ].kind = (uint8_t)kind;
     evq[w % EVQ].note = (uint8_t)note;
     evq[w % EVQ].vel = (uint8_t)vel;
+    evq[w % EVQ].parts = (uint8_t)parts;
     RING_PUBLISH();                             /* the event is written before the ISR may see it */
     ev_w = w + 1u;
+}
+
+static void ev_push(uint32_t kind, uint32_t note, uint32_t vel)
+{
+    ev_push_parts(kind, note, vel, 3u);
+}
+
+/* DX7II stepped bend divides an octave into whole-semitone steps.
+ * Continuous bend uses the separately programmed range. */
+static int32_t bend_for(uint32_t range, uint32_t step, int32_t position_q16)
+{
+    int32_t divisions, position;
+    if (!step)
+        return (int32_t)(((int64_t)position_q16 * (range == 0xffu ? mi_audio.config.bend_range : range) * 256) >> 16);
+    divisions = 12 / (int32_t)(step > 12u ? 12u : step);
+    position = position_q16 * divisions / 65536;
+    return position * 12 * 256 / divisions;
+}
+
+static int32_t voice_bend(void)
+{
+    uint32_t index = pcur;
+    return bend_for(patch_perf[index].range, patch_perf[index].step, mi_bend.current);
 }
 
 static void patch_publish(void)                 /* main loop: hand `edit` to the ISR */
 {
     uint8_t *d = pbuf[pcur ^ 1u];
-    uint32_t op;
+    static const uint8_t peg_shifts[] = {0, 2, 3, 4};
+    uint32_t op, index = pcur ^ 1u;
     memcpy(d, edit, DX_VSZ);
+    memcpy(audio_amem[index], edit_amem, DX7II_AMEM);
+    patch_perf[index].range = edit_has_amem ? (edit_amem[5] >> 2) & 15u : 0xffu;
+    patch_perf[index].step = edit_has_amem ? edit_amem[6] & 15u : 0u;
+    patch_perf[index].mono = edit_has_amem && (edit_amem[5] & 1u);
+    patch_perf[index].bend_mode = edit_has_amem ? (edit_amem[6] >> 4) & 3u : 0u;
+    patch_perf[index].peg_shift = edit_has_amem ? peg_shifts[edit_amem[4] & 3u] : 0u;
+    patch_perf[index].peg_vel = edit_has_amem && (edit_amem[4] & 8u);
+    patch_perf[index].peg_rates = edit_has_amem ? edit_amem[24] & 7u : 0u;
     /* The switches are applied on the way out, so `edit` -- what is drawn, compared and reverted --
      * never carries them. An operator goes off by having its output level taken to zero, which is
      * what the DX7's switch did. Its keyboard level scaling goes with it: a + curve adds to the
@@ -299,13 +610,14 @@ static void patch_publish(void)                 /* main loop: hand `edit` to the
 }
 
 /* ---- the voices (the ISR's) */
-static dxv_t dxv[NV];
+static dxv_t dxv[NV] __attribute__((section(".pool")));
 static struct {
-    uint8_t note, vel, held, sustained;
+    uint8_t note, vel, held, sustained, sostenuto, layer;
     uint32_t age;
 } vst[NV];
 static uint32_t ages;
 static volatile uint32_t v_lit;                 /* bit v: voice v sounds (the main loop reads, for the LEDs) */
+static uint8_t v_last_b;
 static volatile uint8_t v_last;                 /* the newest note: the one the displays follow */
 static volatile uint32_t midi_quiet_blocks;
 
@@ -482,56 +794,587 @@ static uint32_t genv_rel(uint32_t v)            /* 1 if the caller should releas
 static int tnote(uint32_t note)
 {
     int n = (int)note + (int)pbuf[pcur][144] - 24;
+    uint32_t performance = performance_playback;
+    if (performance & 0x10000u)
+        n += (int)(performance & 255u) - 24;
     return n < 0 ? 0 : n > 127 ? 127 : n;
 }
 
-static void v_on(uint32_t note, uint32_t vel)
+/* Texed's DX7II random pitch depths, expressed in cents. A voice retains
+ * its offset for the whole note, including its release. */
+static void start_supplemented_note(dxv_t *voice)
 {
-    uint32_t v, pick = 0, best = 0xFFFFFFFFu, score;
-    for (v = 0; v < NV; v++) {
-        if ((vst[v].held || vst[v].sustained) && vst[v].note == note) score = 0u;
-        else if (!dxv[v].on)                    score = 1u;                     /* never used */
-        else if (!dx_playing(&dxv[v]))          score = 2u;                     /* finished */
-        else if (!vst[v].held && !vst[v].sustained) score = 0x40000000u + vst[v].age;
-        else if (vst[v].sustained)              score = 0x60000000u + vst[v].age;
-        else                                    score = 0x80000000u + vst[v].age;  /* held: oldest */
-        if (score < best) { best = score; pick = v; }
+    static uint32_t random_state = 0x1657a13bu;
+    static const uint8_t cents[] = {0, 5, 11, 17, 23, 29, 35, 41};
+    uint32_t index = pcur, depth;
+    if (patch_perf[index].range == 0xffu)
+        return;
+    depth = cents[(audio_amem[index][4] >> 4) & 7u];
+    if (depth) {
+        random_state ^= random_state << 13;
+        random_state ^= random_state >> 17;
+        random_state ^= random_state << 5;
+        voice->random_pitch = ((int32_t)(random_state & 65535u) - 32768) *
+            (int32_t)(depth * 13981u / 128u) / 256;
     }
-    vst[pick].note = (uint8_t)note;
-    vst[pick].vel = (uint8_t)vel;
-    vst[pick].held = 1; vst[pick].sustained = 0;
-    vst[pick].age = ++ages;
-    dx_init(&dxv[pick], midi_voice, tnote(note), (int)vel);
-    genv_key(pick, 1);
-    v_last = (uint8_t)pick;                     /* the envelope and the diagram follow the newest note */
+}
+
+/* FM Lab renders an LFO per note. For an imported DX7II voice, align the
+ * running notes at the same trigger points as Texed's shared part LFO. */
+static void sync_supplement_lfo(uint32_t newest)
+{
+    uint32_t index = pcur, v;
+    if (patch_perf[index].range == 0xffu)
+        return;
+    if (audio_amem[index][4] & 4u) {
+        for (v = 0; v < NV; v++)
+            if (v != newest && dxv[v].on && !vst[v].layer) {
+                dx_lfo_keydown(&dxv[v].lfo);
+                dxv[v].lfo.phase = dxv[newest].lfo.phase;
+                dxv[v].lfo.rnd = dxv[newest].lfo.rnd;
+            }
+        return;
+    }
+    for (v = 0; v < NV; v++)
+        if (v != newest && dxv[v].on && vst[v].held && !vst[v].layer) {
+            dxv[newest].lfo.phase = dxv[v].lfo.phase;
+            dxv[newest].lfo.rnd = dxv[v].lfo.rnd;
+            dxv[newest].lfo.delaystate = dxv[v].lfo.delaystate;
+            break;
+        }
+}
+
+static uint32_t unison_count(void)
+{
+    uint32_t index = pcur;
+    return patch_perf[index].range != 0xffu && (audio_amem[index][5] & 2u) ? 4u : 1u;
+}
+
+static int32_t unison_offset(uint32_t lane, uint32_t count)
+{
+    int32_t spread = ((audio_amem[pcur][34] & 7u) + 1u) * 5 * (16777216 / 2400);
+    return count == 1u ? 0 : ((int32_t)lane * 2 - 3) * spread;
+}
+
+static int32_t glide_between(uint32_t from, uint32_t to)
+{
+    /* Match the unrounded note-distance calculation without overflowing Q24. */
+    return ((int32_t)from - (int32_t)to) * (16777216 / 12) +
+           tuning_offset(from) - tuning_offset(to);
+}
+
+static uint32_t portamento_time(uint32_t index)
+{
+    uint32_t time = audio_amem[index][8];
+    if (slider_portamento != 0xffu)
+        time = slider_portamento;
+    else if (mi_audio.active[0] & (1u << 5))
+        time = (mi_audio.value[5] * 99u + 63u) / 127u;
+    if (patch_perf[index].range == 0xffu ||
+        ((mi_audio.active[2] & (1u << 1)) && mi_audio.value[65] < 64))
+        return 0;
+    return time > 99u ? 99u : time;
+}
+
+static void set_glide(dxv_t *voice, int32_t initial, int32_t target, uint32_t time, uint32_t step)
+{
+    voice->glide_offset = initial;
+    voice->glide_target = target;
+    voice->glide_rate = DX_PRATE[99u - time] * DX_PENV_UNIT;
+    voice->glide_step = step > 12u ? 12u : (uint8_t)step;
+}
+
+static int dual_note(const dual_layer_t *layer, uint32_t note)
+{
+    int n = (int)note + (int)layer->voice[144] - 24 +
+            (int)(performance_playback & 255u) - 24;
+    return n < 0 ? 0 : n > 127 ? 127 : n;
+}
+
+static void v_start_parts(uint32_t note, uint32_t vel, uint32_t parts)
+{
+    uint32_t count = unison_count(), picked = 0, lane, index = pcur;
+    uint32_t dual = performance_playback & PERFORMANCE_DUAL;
+    const dual_layer_t *layer = &dual_layer[dual_layer_index];
+    uint32_t second = dual ? (layer->has_amem && (layer->amem[5] & 2u) ? 4u : 1u) : 0u;
+    uint32_t time = portamento_time(index), step = (audio_amem[index][7] >> 1) & 15u;
+    uint32_t next = (uint32_t)tnote(note), v, had_previous = vst[v_last].age != 0;
+    int32_t start = glide_between((uint32_t)tnote(vst[v_last].note), next) + dxv[v_last].glide_offset;
+    if ((parts & 1u) && time && (audio_amem[index][7] & 1u)) {
+        /* FOLLOW retargets pedal-held voices. Their original MIDI note and
+         * envelope stay in place, so pedal-up still releases the right voices. */
+        for (v = 0; v < NV; v++)
+            if (dxv[v].on && !vst[v].layer && vst[v].sustained && !vst[v].held)
+                set_glide(&dxv[v], dxv[v].glide_offset,
+                          glide_between(next, (uint32_t)tnote(vst[v].note)), time, step);
+    }
+    const part_midi_t *b_input = &part_b_published[part_b_index];
+    uint32_t b_time = layer->has_amem ? layer->amem[8] : 0u;
+    uint32_t b_step = (layer->amem[7] >> 1) & 15u;
+    uint32_t b_note = (uint32_t)dual_note(layer, note);
+    uint32_t b_previous = (uint32_t)dual_note(layer, vst[v_last_b].note);
+    uint32_t b_has_previous = vst[v_last_b].age != 0 && vst[v_last_b].layer;
+    int32_t b_start = ((int32_t)b_previous - (int32_t)b_note) * (16777216 / 12) + dxv[v_last_b].glide_offset;
+    if (b_input->active[0] & (1u << 5)) b_time = b_input->value[5] * 99u / 127u;
+    if ((b_input->active[2] & 2u) && b_input->value[65] < 64u) b_time = 0;
+    if (b_time > 99u) b_time = 99u;
+    if (layer->tuning_mask & 2u) b_start += tuning_offset(b_previous) - tuning_offset(b_note);
+    if ((parts & 2u) && b_time && (layer->amem[7] & 1u)) {
+        for (v = 0; v < NV; v++) {
+            if (dxv[v].on && vst[v].layer && vst[v].sustained && !vst[v].held) {
+                uint32_t old = (uint32_t)dual_note(layer, vst[v].note);
+                int32_t target = ((int32_t)b_note - (int32_t)old) * (16777216 / 12);
+                if (layer->tuning_mask & 2u)
+                    target += tuning_offset(b_note) - tuning_offset(old);
+                set_glide(&dxv[v], dxv[v].glide_offset, target, b_time, b_step);
+            }
+        }
+    }
+    for (lane = 0; lane < count + second; lane++) {
+        uint32_t part = lane >= count;
+        uint32_t v, pick = 0, best = 0xFFFFFFFFu;
+        if (!(parts & (1u << part)))
+            continue;
+        for (v = 0; v < NV; v++) {
+            uint32_t score;
+            if (picked & (1u << v)) continue;
+            if ((vst[v].held || vst[v].sustained || vst[v].sostenuto) && vst[v].note == note && vst[v].layer == part) score = 0u;
+            else if (!dxv[v].on) score = 1u;
+            else if (!dx_playing(&dxv[v])) score = 2u;
+            else if (!vst[v].held && !vst[v].sustained && !vst[v].sostenuto) score = 0x40000000u + vst[v].age;
+            else if (vst[v].sustained || vst[v].sostenuto) score = 0x60000000u + vst[v].age;
+            else score = 0x80000000u + vst[v].age;
+            if (score < best) { best = score; pick = v; }
+        }
+        picked |= 1u << pick;
+        vst[pick].note = (uint8_t)note;
+        vst[pick].vel = (uint8_t)vel;
+        vst[pick].held = 1; vst[pick].sustained = vst[pick].sostenuto = 0;
+        vst[pick].age = ++ages;
+        vst[pick].layer = (uint8_t)part;
+        if (part) {
+            dx_init(&dxv[pick], layer->voice, (int)b_note, (int)vel);
+            if (b_time && b_has_previous)
+                set_glide(&dxv[pick], b_start, 0, b_time, b_step);
+            v_last_b = (uint8_t)pick;
+            if (second == 4u)
+                dxv[pick].random_pitch = ((int32_t)(lane - count) * 2 - 3) *
+                    (int32_t)((layer->amem[34] & 7u) + 1u) * 5 * (16777216 / 2400);
+        } else {
+            dx_init(&dxv[pick], midi_voice, tnote(note), (int)vel);
+            start_supplemented_note(&dxv[pick]);
+            dxv[pick].random_pitch += unison_offset(lane, count);
+            if (time && had_previous)
+                set_glide(&dxv[pick], start, 0, time, step);
+            sync_supplement_lfo(pick);
+            v_last = (uint8_t)pick;
+        }
+        genv_key(pick, 1);
+    }
+}
+
+typedef struct {
+    int32_t pitch_bias;
+    uint32_t pitch, amp, eg_bias, volume;
+} dx7ii_mod_t;
+
+static dx7ii_mod_t dx7ii_modulation(const uint8_t *amem, uint32_t enabled, const part_midi_t *part)
+{
+    static const uint8_t sources[] = {1, 4, 2, MI_PRESSURE, 11, 13};
+    static const uint8_t offsets[] = {9, 12, 16, 20, 26, 30};
+    dx7ii_mod_t mod = {0, 0, 0, 0, 32768u};
+    uint32_t i, eg = 0, eg_assigned = 0;
+    int32_t bias = 0;
+    if (!enabled)
+        return mod;
+    for (i = 0; i < sizeof sources; i++) {
+        const uint8_t *route = amem + offsets[i];
+        uint32_t source = i == 5u ? (part ? yamaha_midi_control_b : yamaha_midi_control_a) : sources[i];
+        const uint32_t *active = part ? part->active : mi_audio.active;
+        const uint8_t *values = part ? part->value : mi_audio.value;
+        uint32_t seen = active[source >> 5] & (1u << (source & 31u));
+        uint32_t cc = seen ? values[source] : 0u;
+        if (i == 1u && (amem[34] & 8u))
+            continue;
+        mod.pitch += cc * route[0] / 100u;
+        mod.amp += cc * route[1] / 100u;
+        eg += cc * route[2] / 100u;
+        eg_assigned |= route[2];
+        if (i == 2u || i == 3u)
+            bias += ((int32_t)route[3] - 50) * (int32_t)cc;
+        if (i == 1u || i >= 4u) {
+            uint32_t volume_cc = seen ? cc : 127u;
+            uint32_t range = route[3] > 99u ? 99u : route[3];
+            uint32_t reduction = range * (127u - volume_cc) * 32768u / (99u * 127u);
+            mod.volume = (mod.volume * (32768u - reduction)) >> 15;
+        }
+    }
+    if (mod.pitch > 127u) mod.pitch = 127u;
+    if (mod.amp > 127u) mod.amp = 127u;
+    if (eg_assigned && eg < 127u) mod.eg_bias = (127u - eg) << 17;
+    if (bias > 6350) bias = 6350;
+    if (bias < -6350) bias = -6350;
+    mod.pitch_bias = (int32_t)((int64_t)bias * 16777216 / 6350);
+    return mod;
+}
+
+static void apply_voice_modulation(uint32_t v, const dx7ii_mod_t *mod)
+{
+    static const uint32_t extended_ams[] = {
+        0, 2171169, 4342338, 5263440, 6250335, 7171437, 11974327, 16777216
+    };
+    uint32_t index = pcur, op;
+    dxv_t *voice = &dxv[v];
+    voice->supp_pitch_mod = (uint8_t)mod->pitch;
+    voice->supp_amp_mod = mod->amp << 17;
+    voice->supp_eg_bias = mod->eg_bias;
+    voice->supp_pitch_bias = mod->pitch_bias;
+    for (op = 0; op < 6u; op++) {
+        uint32_t code = (audio_amem[index][1u + op / 2u] >> ((op & 1u) * 3u)) & 7u;
+        if (slider_ams[op] != 0xffu)
+            voice->ams[op] = extended_ams[slider_ams[op]];
+        else if (patch_perf[index].range != 0xffu && code > 3u)
+            voice->ams[op] = extended_ams[code];
+        else
+            voice->ams[op] = DX_AMSENS[midi_voice[21u * op + 14u] & 3u];
+    }
+}
+
+/* Six operator records, each containing its offset and 40 key-group levels.
+ * The Yamaha wire format packs each raw byte as two ASCII nibbles. */
+static uint32_t fks_byte(const uint8_t *table, uint32_t index)
+{
+    return ((uint32_t)(table[2u * index] - 0x30u) << 4) | (table[2u * index + 1u] - 0x30u);
+}
+
+static void apply_fractional_scaling(uint32_t v, uint32_t index)
+{
+    uint32_t op, note = (uint32_t)tnote(vst[v].note);
+    uint32_t group = note <= 12u ? 1u : 2u + (note - 13u) / 3u;
+    uint32_t flags = fks_active && patch_perf[index].range != 0xffu ? audio_amem[index][0] : 0u;
+    const uint8_t *table = fks_data[fks_index];
+    if (!(flags & 63u))
+        return;
+    for (op = 0; op < 6u; op++) {
+        if ((flags >> op & 1u) && !(opmute >> op & 1u)) {
+            const uint8_t *o = midi_voice + op * 21u;
+            uint32_t at = op * 41u;
+            int offset = (int)fks_byte(table, at), rs, base;
+            int level = (int)fks_byte(table, at + group);
+            if (offset >= 128) offset -= 256;
+            level += offset;
+            if (level < 0) level = 0;
+            if (level > 255) level = 255;
+            /* The fractional level replaces the normal curve and keeps key velocity. */
+            base = dx_fractional_level(o, (int)note, vst[v].vel, level, &rs);
+            if (dxv[v].env[op].outlevel != base)
+                dx_env_rescale(&dxv[v].env[op], o, o + 4, base, rs);
+        }
+    }
+}
+
+static void apply_pitch_envelope_settings(uint32_t v)
+{
+    uint32_t index = pcur;
+    dxv_t *voice = &dxv[v];
+    uint8_t sensitivity = patch_perf[index].peg_rates;
+    uint8_t rate_scale = sensitivity ? dx_rate_scale(tnote(vst[v].note), sensitivity) : 0u;
+    apply_fractional_scaling(v, index);
+    voice->key_pitch_offset = tuning_offset((uint32_t)tnote(vst[v].note));
+    voice->master_tune = master_tune_q24;
+    voice->peg_shift = patch_perf[index].peg_shift;
+    voice->peg_velocity = patch_perf[index].peg_vel ? vst[v].vel : 0u;
+    if (voice->penv.rate_scale != rate_scale) {
+        voice->penv.rate_scale = rate_scale;
+        dx_penv_advance(&voice->penv, voice->penv.ix);
+    }
+}
+
+/* LOW and HIGH select the extreme physically held note. KEY ON excludes
+ * sustain-only and release voices, which NORMAL continues to bend. */
+static void update_bend_gates(uint32_t mode, uint32_t part)
+{
+    int extreme = -1;
+    uint32_t v;
+    if (mode == 1u || mode == 2u) {
+        for (v = 0; v < NV; v++) {
+            int note = vst[v].note;
+            if (vst[v].layer == part && dxv[v].on && vst[v].held &&
+                (extreme < 0 || (mode == 1u ? note < extreme : note > extreme)))
+                extreme = note;
+        }
+    }
+    for (v = 0; v < NV; v++)
+        if (vst[v].layer == part)
+            dxv[v].bend_blocked = mode && (!vst[v].held || (mode != 3u && vst[v].note != extreme));
+}
+
+static void prepare_performance_voice(uint32_t v, const dx7ii_mod_t *a, const dx7ii_mod_t *b,
+                                      const dual_layer_t *layer)
+{
+    static const uint8_t peg_shift[] = {0, 2, 3, 4};
+    static const uint32_t ams[] = {0, 2171169, 4342338, 5263440, 6250335, 7171437, 11974327, 16777216};
+    dxv_t *voice = &dxv[v];
+    if (vst[v].layer) {
+        uint32_t note = (uint32_t)dual_note(layer, vst[v].note), op, rate;
+        voice->use_part_bend = 1;
+        voice->part_bend = bend_for((layer->amem[5] >> 2) & 15u, layer->amem[6] & 15u, part_b_published[part_b_index].bend) * 65536 / 12;
+        voice->master_tune = master_tune_q24;
+        voice->key_pitch_offset = (layer->tuning_mask & 2u ? tuning_offset(note) : 0) -
+                                  (int32_t)layer->detune * 49932;
+        voice->supp_pitch_mod = (uint8_t)b->pitch;
+        voice->supp_amp_mod = b->amp << 17;
+        voice->supp_eg_bias = b->eg_bias;
+        voice->supp_pitch_bias = b->pitch_bias;
+        voice->peg_shift = peg_shift[layer->amem[4] & 3u];
+        voice->peg_velocity = layer->amem[4] & 8u ? vst[v].vel : 0;
+        rate = dx_rate_scale((int)note, layer->amem[24] & 7u);
+        if (rate != voice->penv.rate_scale) {
+            voice->penv.rate_scale = (uint8_t)rate;
+            dx_penv_advance(&voice->penv, voice->penv.ix);
+        }
+        for (op = 0; op < 6u; op++) {
+            uint32_t code = (layer->amem[1u + op / 2u] >> ((op & 1u) * 3u)) & 7u;
+            if (code > 3u) voice->ams[op] = ams[code];
+            if (layer->has_scaling && (layer->amem[0] & (1u << op))) {
+                uint32_t group = note <= 12u ? 1u : 2u + (note - 13u) / 3u;
+                const uint8_t *table = layer->scaling + op * 41u;
+                const uint8_t *patch = layer->voice + op * 21u;
+                int offset = table[0] < 128u ? table[0] : (int)table[0] - 256;
+                int level = table[group] + offset, rates, target;
+                level = level < 0 ? 0 : level > 255 ? 255 : level;
+                target = dx_fractional_level(patch, (int)note, vst[v].vel, level, &rates);
+                if (voice->env[op].outlevel != target)
+                    dx_env_rescale(&voice->env[op], patch, patch + 4, target, rates);
+            }
+        }
+    } else {
+        voice->bright = midi_brightness;
+        voice->controller_vibrato = midi_vibrato;
+        voice->controller_bias = midi_bias;
+        voice->controller_mutes = opmute;
+        apply_voice_modulation(v, a);
+        apply_pitch_envelope_settings(v);
+        if (performance_playback & PERFORMANCE_DUAL) {
+            if (!(layer->tuning_mask & 1u))
+                voice->key_pitch_offset = 0;
+            voice->key_pitch_offset += (int32_t)layer->detune * 49932;
+        }
+    }
+}
+
+/* A single four-stage Pan EG follows the global keyboard gate. The
+ * editor levels are centred at 50 and use the same rate curve as the PEG. */
+static int32_t pan_eg_level;
+static void advance_pan_envelope(const dual_layer_t *layer)
+{
+    static const dual_layer_t *active;
+    static uint32_t stage = 4u, was_down;
+    uint32_t v, down = 0;
+    int32_t target, increment;
+    for (v = 0; v < NV; v++)
+        down |= vst[v].held != 0u;
+    if (layer != active) {
+        active = layer;
+        stage = 4u;
+        was_down = 0;
+        pan_eg_level = ((int32_t)layer->pan_levels[3] - 50) * 655;
+    }
+    if (down != was_down) {
+        stage = down ? 0u : 3u;
+        was_down = down;
+    }
+    if (stage >= 4u || (stage == 3u && down))
+        return;
+    target = ((int32_t)layer->pan_levels[stage] - 50) * 655;
+    increment = (int32_t)(DX_PRATE[layer->pan_rates[stage]] * DX_PENV_UNIT >> 8);
+    if (increment < 1) increment = 1;
+    if (pan_eg_level < target)
+        pan_eg_level = target - pan_eg_level <= increment ? target : pan_eg_level + increment;
+    else if (pan_eg_level > target)
+        pan_eg_level = pan_eg_level - target <= increment ? target : pan_eg_level - increment;
+    if (pan_eg_level == target)
+        stage++;
+}
+
+static int32_t dual_pan_position(const dual_layer_t *layer)
+{
+    int32_t source = 0, position;
+    if (dxv[v_last].on) {
+        if (layer->pan_source == 1u)
+            source = (int32_t)vst[v_last].vel * 512 - 32768;
+        else if (layer->pan_source == 2u)
+            source = ((int32_t)vst[v_last].note - 60) * 480;
+        else {
+            dx_lfo_t lfo = dxv[v_last].lfo;
+            source = (dx_lfo_sample(&lfo) >> 8) - 32768;
+        }
+    }
+    position = pan_eg_level + source * layer->pan_range / 99;
+    return position < -32768 ? -32768 : position > 32768 ? 32768 : position;
+}
+
+static uint32_t layer_gain(uint32_t part, const dual_layer_t *layer,
+                           const dx7ii_mod_t *a, const dx7ii_mod_t *b)
+{
+    uint32_t balance = part ? layer->balance : 100u - layer->balance;
+    uint32_t gain = (part ? b->volume : a->volume) * (balance > 50u ? 50u : balance) / 50u;
+    if (layer->pan_mode == 1u || layer->pan_mode == (part ? 3u : 2u)) {
+        int32_t level = dual_pan_position(layer);
+        if (level < 0)
+            gain = (uint32_t)(((int64_t)gain * (32768 + level)) >> 15);
+    }
+    return gain;
 }
 
 static void v_release(uint32_t v)
 {
     vst[v].held = 0;
-    if (midi_sustain) vst[v].sustained = 1;
+    if (midi_sustain & (1u << vst[v].layer)) vst[v].sustained = 1;
     else {
         vst[v].sustained = 0;
-        if (genv_rel(v)) dx_keyup(&dxv[v]);
+        if (!vst[v].sostenuto && genv_rel(v)) dx_keyup(&dxv[v]);
     }
 }
 
-static void v_pedal(uint32_t down)
+static void v_pedal(uint32_t down, uint32_t parts)
 {
     uint32_t v;
-    midi_sustain = down != 0u;
-    if (!midi_sustain)
-        for (v = 0; v < NV; v++)
-            if (vst[v].sustained && !vst[v].held) v_release(v);
+    uint32_t released = down ? 0u : midi_sustain & parts;
+    midi_sustain = down ? midi_sustain | parts : midi_sustain & ~parts;
+    for (v = 0; v < NV; v++)
+        if ((released & (1u << vst[v].layer)) && vst[v].sustained && !vst[v].held)
+            v_release(v);
+}
+
+static void v_sostenuto(uint32_t down, uint32_t parts)
+{
+    uint32_t v, changed = down ? parts & ~midi_sostenuto : parts & midi_sostenuto;
+    midi_sostenuto = down ? midi_sostenuto | parts : midi_sostenuto & ~parts;
+    for (v = 0; v < NV; v++) {
+        if (!(changed & (1u << vst[v].layer)))
+            continue;
+        if (down) {
+            vst[v].sostenuto = dxv[v].on && vst[v].held;
+        } else if (vst[v].sostenuto) {
+            vst[v].sostenuto = 0;
+            if (!vst[v].held && !vst[v].sustained && genv_rel(v))
+                dx_keyup(&dxv[v]);
+        }
+    }
+}
+
+static void v_release_parts(uint32_t note, uint32_t parts)
+{
+    uint32_t v;
+    for (v = 0; v < NV; v++)
+        if ((parts & (1u << vst[v].layer)) && dxv[v].on && vst[v].held && vst[v].note == note)
+            v_release(v);
+}
+
+/* Dual keeps one last-note stack per mono part. Polyphonic parts continue
+ * to use the common allocator, including their four-lane unison. */
+#define DUAL_KEYS 16u
+typedef struct { uint8_t count, note[DUAL_KEYS], velocity[DUAL_KEYS]; } dual_keys_t;
+static dual_keys_t dual_keys[2];
+
+static uint32_t dual_mono_mask(void)
+{
+    const dual_layer_t *layer = &dual_layer[dual_layer_index];
+    return (patch_perf[pcur].mono ? 1u : 0u) |
+           (layer->has_amem && (layer->amem[5] & 1u) ? 2u : 0u);
+}
+
+static int dual_drop(dual_keys_t *stack, uint32_t note)
+{
+    uint32_t i = 0;
+    while (i < stack->count && stack->note[i] != note) i++;
+    if (i == stack->count) return 0;
+    for (; i + 1u < stack->count; i++) {
+        stack->note[i] = stack->note[i + 1u];
+        stack->velocity[i] = stack->velocity[i + 1u];
+    }
+    stack->count--;
+    return 1;
+}
+
+static int dual_retarget(uint32_t part, uint32_t note, uint32_t velocity)
+{
+    const dual_layer_t *layer = &dual_layer[dual_layer_index];
+    const uint8_t *patch = part ? layer->voice : midi_voice;
+    const uint8_t *amem = part ? layer->amem : audio_amem[pcur];
+    const part_midi_t *controls = &part_b_published[part_b_index];
+    uint32_t v, found = 0, step = (amem[7] >> 1) & 15u;
+    uint32_t time = part ? amem[8] : portamento_time(pcur);
+    int next = part ? dual_note(layer, note) : tnote(note);
+    if (part && (controls->active[0] & (1u << 5))) time = controls->value[5] * 99u / 127u;
+    if (part && (controls->active[2] & 2u) && controls->value[65] < 64u) time = 0;
+    if (time > 99u) time = 99u;
+    for (v = 0; v < NV; v++) {
+        int previous, delta;
+        if (!dxv[v].on || !vst[v].held || vst[v].layer != part)
+            continue;
+        previous = part ? dual_note(layer, vst[v].note) : tnote(vst[v].note);
+        delta = (previous - next) * (16777216 / 12);
+        if (layer->tuning_mask & (1u << part))
+            delta += tuning_offset((uint32_t)previous) - tuning_offset((uint32_t)next);
+        dx_retune(&dxv[v], patch, next, (int)velocity);
+        vst[v].note = (uint8_t)note;
+        vst[v].vel = (uint8_t)velocity;
+        vst[v].age = ++ages;
+        if (time)
+            set_glide(&dxv[v], dxv[v].glide_offset + delta, 0, time, step);
+        else
+            dxv[v].glide_offset = dxv[v].glide_target = 0;
+        found = 1;
+    }
+    return found;
+}
+
+static void v_on_parts(uint32_t note, uint32_t vel, uint32_t parts)
+{
+    if (performance_playback & PERFORMANCE_DUAL) {
+        uint32_t part, mono = dual_mono_mask() & parts;
+        for (part = 0; part < 2u; part++) {
+            dual_keys_t *stack = &dual_keys[part];
+            if (!(mono & (1u << part))) continue;
+            dual_drop(stack, note);
+            if (stack->count == DUAL_KEYS)
+                dual_drop(stack, stack->note[0]);
+            stack->note[stack->count] = (uint8_t)note;
+            stack->velocity[stack->count++] = (uint8_t)vel;
+            if (dual_retarget(part, note, vel))
+                parts &= ~(1u << part);
+        }
+    }
+    if (parts)
+        v_start_parts(note, vel, parts);
+}
+
+static void v_off_parts(uint32_t note, uint32_t parts)
+{
+    if (performance_playback & PERFORMANCE_DUAL) {
+        uint32_t part, mono = dual_mono_mask() & parts;
+        for (part = 0; part < 2u; part++) {
+            dual_keys_t *stack = &dual_keys[part];
+            uint32_t was_top = stack->count && stack->note[stack->count - 1u] == note;
+            if (!(mono & (1u << part)) || !dual_drop(stack, note) || !was_top || !stack->count)
+                continue;
+            if (!dual_retarget(part, stack->note[stack->count - 1u], stack->velocity[stack->count - 1u]))
+                v_start_parts(stack->note[stack->count - 1u], stack->velocity[stack->count - 1u], 1u << part);
+        }
+    }
+    v_release_parts(note, parts);
+}
+
+static void v_on(uint32_t note, uint32_t vel)
+{
+    v_on_parts(note, vel, 3u);
 }
 
 static void v_off(uint32_t note)
 {
-    uint32_t v;
-    for (v = 0; v < NV; v++)
-        if (dxv[v].on && vst[v].held && vst[v].note == note) {
-            v_release(v);
-        }
+    v_off_parts(note, 3u);
 }
 
 /* ---- mono mode (FM Lab's; the DX7 has nothing to say about it, which is why the switch lives in
@@ -542,9 +1385,10 @@ static void v_off(uint32_t note)
  * envelopes start again only when nothing was already held, so a slur keeps the attack it began
  * with and a separated note gets its own. On an FM patch that is a bigger difference than it sounds
  * -- the attack is where most of the bright modulation lives, so legato playing is a different
- * timbre, not just a different articulation. There is no portamento: the pitch steps. */
+ * timbre, not just a different articulation. DX7II voices can glide between held notes. */
 #define MSTK 16                                 /* more fingers than this and the oldest is forgotten */
-static volatile uint8_t monomode;               /* the ISR's; the main loop asks for it with EV_MONO */
+static volatile uint8_t monomode;               /* effective playback mode, owned by the ISR */
+static uint8_t global_monomode;                 /* fallback for voices without AMEM */
 static uint8_t mnote[MSTK], mvel[MSTK], mheld;  /* the keys down, oldest first; the top is what sounds */
 
 static uint32_t m_drop(uint32_t note)           /* take a key off the stack; 1 if it was there */
@@ -562,15 +1406,32 @@ static uint32_t m_drop(uint32_t note)           /* take a key off the stack; 1 i
 
 static void m_follow(uint32_t note, uint32_t vel, int again)
 {
-    vst[0].note = (uint8_t)note;
-    vst[0].vel = (uint8_t)vel;
-    vst[0].age = ++ages;
-    if (again)
-        dx_init(&dxv[0], midi_voice, tnote(note), (int)vel);
-    else
-        dx_retune(&dxv[0], midi_voice, tnote(note), (int)vel);
-    vst[0].sustained = 0;
-    genv_key(0, again);                         /* a slur keeps the envelope it began with */
+    uint32_t index = pcur, previous = (uint32_t)tnote(vst[0].note), next = (uint32_t)tnote(note);
+    uint32_t time = portamento_time(index), step = (audio_amem[index][7] >> 1) & 15u;
+    uint32_t count = unison_count(), v;
+    int enabled = time && (!again || ((audio_amem[index][7] & 1u) && vst[0].age));
+    int32_t delta = glide_between(previous, next);
+    for (v = 0; v < count; v++) {
+        int32_t initial = dxv[v].glide_offset + delta;
+        vst[v].note = (uint8_t)note;
+        vst[v].vel = (uint8_t)vel;
+        vst[v].age = ++ages;
+        vst[v].layer = 0;
+        vst[v].held = 1;
+        vst[v].sustained = 0;
+        if (again) {
+            vst[v].sostenuto = 0;
+            dx_init(&dxv[v], midi_voice, tnote(note), (int)vel);
+            start_supplemented_note(&dxv[v]);
+            dxv[v].random_pitch += unison_offset(v, count);
+        } else
+            dx_retune(&dxv[v], midi_voice, tnote(note), (int)vel);
+        if (enabled)
+            set_glide(&dxv[v], initial, 0, time, step);
+        else
+            dxv[v].glide_offset = dxv[v].glide_target = 0;
+        genv_key(v, again);
+    }
     v_last = 0;
 }
 
@@ -594,19 +1455,43 @@ static void m_off(uint32_t note)
     if (!m_drop(note))
         return;
     if (!mheld) {
-        v_release(0);
+        v_off(note);
         return;
     }
-    m_follow(mnote[mheld - 1u], mvel[mheld - 1u], 0);
+    if (vst[0].note != mnote[mheld - 1u])
+        m_follow(mnote[mheld - 1u], mvel[mheld - 1u], 0);
+}
+
+static void sync_mono_mode(void)
+{
+    uint32_t index = pcur, v;
+    uint8_t mono = patch_perf[index].range == 0xffu ? global_monomode : patch_perf[index].mono;
+    static uint8_t previous_count = 1;
+    uint8_t count = (uint8_t)unison_count();
+    if (performance_playback & PERFORMANCE_DUAL)
+        mono = 0;
+    if (mono == monomode && count == previous_count)
+        return;
+    monomode = mono;
+    previous_count = count;
+    for (v = 0; v < NV; v++) {
+        dxv[v].on = vst[v].held = vst[v].sustained = vst[v].sostenuto = 0;
+        vst[v].age = 0;
+        dxv[v].glide_offset = dxv[v].glide_target = 0;
+        genv[v].st = GS_OFF;
+        genv[v].hold = 0;
+    }
+    mheld = 0;
 }
 
 static void ev_drain(void)                      /* audio ISR, before the render */
 {
     if (ev_overflow) {
         uint32_t v;
-        ev_r = ev_w; mheld = midi_sustain = 0; midi_silence = 1;
+        ev_r = ev_w; mheld = midi_sustain = midi_sostenuto = 0; midi_silence = 1;
+        dual_keys[0].count = dual_keys[1].count = 0;
         for (v = 0; v < NV; v++) {
-            dxv[v].on = vst[v].held = vst[v].sustained = 0;
+            dxv[v].on = vst[v].held = vst[v].sustained = vst[v].sostenuto = 0;
             genv[v].st = GS_OFF; genv[v].hold = 0;
         }
         RING_PUBLISH(); ev_overflow = 0;
@@ -615,32 +1500,39 @@ static void ev_drain(void)                      /* audio ISR, before the render 
         const ev_t *e = &evq[ev_r % EVQ];
         uint32_t v;
         switch (e->kind) {
-        case EV_ON:  if (monomode) m_on(e->note, e->vel); else v_on(e->note, e->vel); break;
-        case EV_OFF: if (monomode) m_off(e->note); else v_off(e->note); break;
+        case EV_ON:  if (monomode) m_on(e->note, e->vel); else v_on_parts(e->note, e->vel, e->parts); break;
+        case EV_OFF: if (monomode) m_off(e->note); else v_off_parts(e->note, e->parts); break;
         case EV_PATCH:                          /* the voice changed under the sounding notes */
+            sync_mono_mode();
             for (v = 0; v < NV; v++)
-                if (dxv[v].on)
+                if (dxv[v].on && !vst[v].layer)
                     dx_update(&dxv[v], midi_voice, tnote(vst[v].note), (int)vst[v].vel);
             break;
-        case EV_MONO:                           /* the switch itself: start the new mode from silence */
-            monomode = (uint8_t)e->note;
-            for (v = 0; v < NV; v++) {
-                dxv[v].on = 0; vst[v].held = vst[v].sustained = 0; genv[v].st = GS_OFF; genv[v].hold = 0;
-            }
-            mheld = 0;
+        case EV_MONO:
+            global_monomode = (uint8_t)e->note;
+            sync_mono_mode();
             break;
         case EV_PANIC:
         case EV_SILENCE:
             for (v = 0; v < NV; v++) {
-                dxv[v].on = 0; vst[v].held = vst[v].sustained = 0; genv[v].st = GS_OFF; genv[v].hold = 0;
+                if (!(e->parts & (1u << vst[v].layer))) continue;
+                dxv[v].on = 0;
+                vst[v].held = vst[v].sustained = vst[v].sostenuto = 0;
+                genv[v].st = GS_OFF;
+                genv[v].hold = 0;
+                vst[v].age = 0;
             }
-            mheld = 0;
-            if (e->kind == EV_SILENCE) midi_silence = 1;
+            if (e->parts & 1u) mheld = dual_keys[0].count = 0;
+            if (e->parts & 2u) dual_keys[1].count = 0;
+            if (e->kind == EV_SILENCE && e->parts == 3u) midi_silence = 1;
             break;
-        case EV_SUSTAIN: v_pedal(e->note); break;
+        case EV_SUSTAIN: v_pedal(e->note, e->parts); break;
+        case EV_SOSTENUTO: v_sostenuto(e->note, e->parts); break;
         case EV_RELEASE_ALL:
-            mheld = 0;
-            for (v = 0; v < NV; v++) if (vst[v].held) v_release(v);
+            if (e->parts & 1u) mheld = dual_keys[0].count = 0;
+            if (e->parts & 2u) dual_keys[1].count = 0;
+            for (v = 0; v < NV; v++)
+                if (vst[v].held && (e->parts & (1u << vst[v].layer))) v_release(v);
             break;
         default: break;
         }
@@ -881,16 +1773,9 @@ static void cpu_report(uint32_t ticks, const cpu_profile_t *parts)
     if ((cpu_over & 3u) == 3u) v_shed();
 }
 
-/* ---- the filter's coefficients, as the ISR reads them. Worked out in the main loop, because they
- * need a division and the ISR has no time for one; handed over the way the patch is, by writing
- * the spare half and flipping the index, so the ISR never reads a half-written set. */
-typedef struct { int32_t a1, a2, a3, k; uint32_t type; } flt_t;
-static flt_t fbuf[2];
-static volatile uint8_t fcur;                   /* the ISR reads fbuf[fcur] */
-
 /* ---- the effects
  *
- * Four, after the filter and after the analyser's tap, so the spectrum and the wave go on showing
+ * Four, after the analyser's tap, so the spectrum and the wave go on showing
  * what the operators made and these are the room it is played in. They are always in series --
  * PHASER, CHORUS, DELAY, REVERB, the order a pedalboard would put them in -- and each is off at
  * MIX 0, which is off and free: the ISR skips it. Up to the chorus the sound is mono; the chorus
@@ -908,7 +1793,7 @@ static volatile uint8_t fcur;                   /* the ISR reads fbuf[fcur] */
  * smear the attack. DECAY is how long it takes to fall 60 dB; DAMP takes the top off each pass,
  * as soft walls do; PRE is the time before the first reflection, which is how big the room sounds.
  *
- * The coefficients come from the main loop through a double buffer, as the filter's do. */
+ * The coefficients come from the main loop through a double buffer. */
 static const uint16_t FX_RATE[100] = {   /* centihertz: 0.05 Hz .. 10 Hz, evenly in pitch */
     5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 9, 9,
     10, 10, 11, 11, 12, 12, 13, 14, 15, 15, 16, 17,
@@ -1238,7 +2123,7 @@ static const int32_t HB_Q[16] = {      /* Q24: the taps 1, 3, 5 .. 31 either sid
     5319600, -1718700, 968449, -628967, 430129, -298713, 206621, -140529,
     93007, -59298, 36002, -20503, 10706, -4925, 1829, -403};
 #define HB_H 62u                                /* the history: the taps less one */
-static int32_t hb_x[HB_H + 2u * DX_N];
+static int32_t hb_x[HB_H + 2u * DX_N], hb_right[HB_H + 2u * DX_N];
 static volatile uint8_t os_want;                /* SAMPLE RATE 88.2K, read by the audio ISR once a render */
 /* SAMPLE RATE under 44.1 kHz: the voices held, each value kept until the slower clock ticks again,
  * as a DAC running at that rate would. Nothing stops what is over half the rate first, so it folds
@@ -1251,33 +2136,39 @@ static const uint8_t CRUSH_SH[4] = {16, 12, 8, 0};   /* BIT DEPTH 8 12 16 24: th
 static volatile uint8_t crush_sh;               /* ..as the ISR reads it */
 static volatile uint8_t out_mono;               /* OUTPUT MONO: both sides the sum, for a mono plug */
 
-static void hb_down(int32_t *x)                 /* x[2 * DX_N] at 88.2 kHz, the sum -> x[DX_N], Q23 */
+static void hb_down_with_history(int32_t *x, int32_t *history)                 /* x[2 * DX_N] at 88.2 kHz, the sum -> x[DX_N], Q23 */
 {
     uint32_t i, j;
     for (i = 0; i < 2u * DX_N; i++)
-        hb_x[HB_H + i] = x[i] >> (OUT_SHIFT - 8);
+        history[HB_H + i] = x[i] >> (OUT_SHIFT - 8);
     for (i = 0; i < DX_N; i++) {
-        const int32_t *c = &hb_x[32u + 2u * i];
+        const int32_t *c = &history[32u + 2u * i];
         int64_t a = (int64_t)c[0] << 23;
         for (j = 0; j < 16u; j++)
             a += (int64_t)HB_Q[j] * (c[-(int32_t)(2u * j + 1u)] + c[2u * j + 1u]);
         x[i] = (int32_t)((a + (1 << 23)) >> 24);
     }
     for (i = 0; i < HB_H; i++)
-        hb_x[i] = hb_x[2u * DX_N + i];
+        history[i] = history[2u * DX_N + i];
 }
 
-static void fm_midi_prepare(flt_t *filter, fx_t *effects);
+static void hb_down(int32_t *x)
+{
+    hb_down_with_history(x, hb_x);
+}
+
+
+static void fm_midi_prepare(fx_t *effects);
 
 static void app_audio(int32_t *out, uint32_t n)
 {
-    static int32_t mono[2 * DX_N], one[2 * DX_N];
+    static int32_t mono[2 * DX_N], one[2 * DX_N], right[2 * DX_N];
+    static int32_t side_dc_in, side_dc_out;
+    static uint8_t was_split;
     static int32_t dc_x, dc_y;
-    static int32_t f_ic1, f_ic2;                /* the filter's two integrators */
     static int32_t sr_held;                     /* SAMPLE RATE: the value being held.. */
     static uint32_t sr_acc;                     /* ..and how far the slow clock is to its next tick */
     uint32_t hz = sr_hz;
-    flt_t ft = fbuf[fcur];
     fx_t live_effects;
     const fx_t *xf = &live_effects;
     const play_t *pq = &plbuf[plcur];
@@ -1286,49 +2177,85 @@ static void app_audio(int32_t *out, uint32_t n)
     uint32_t ge;
     uint32_t os = os_want ? 1u : 0u, m = DX_N << os;
     int32_t controller_pitch;
+    dx7ii_mod_t mod;
 
 #ifdef FM_CPU1
     fm_cpu1_begin(t0,n);
 #endif
     cpu_reset_pending();
-    mi_audio_sync(); fm_midi_prepare(&ft,&live_effects);
+    mi_audio_sync(); fm_midi_prepare(&live_effects);
     ev_drain();
     if (midi_silence) {
-        dc_x = dc_y = f_ic1 = f_ic2 = sr_held = 0; sr_acc = 0;
-        memset(hb_x,0,sizeof hb_x); memset(&xs,0,sizeof xs);
+        dc_x = dc_y = sr_held = 0; sr_acc = 0;
+        memset(hb_x,0,sizeof hb_x); memset(hb_right,0,sizeof hb_right); memset(&xs,0,sizeof xs);
+        side_dc_in = side_dc_out = 0;
         xs.ph_a = PH_A[PH_LO >> 8];
         memset(sq_left,0,sizeof sq_left); arp_note = 0xFFu; clk_a = 0;
         midi_silence = 0;
     }
-    if (!ft.type)                               /* off is off: nothing kept to ring when it comes back */
-        f_ic1 = f_ic2 = 0;
     if (os && !dx_os)                           /* switched on: no stale history to play out */
         for (i = 0; i < HB_H; i++)
-            hb_x[i] = 0;
+            hb_x[i] = hb_right[i] = 0;
     dx_os = (uint8_t)os;
     tick = fm1_ticks(); parts.control = tick-t0;
 
     for (b = 0; b < n; b += DX_N) {
-        mi_tick(DX_N); fm_midi_prepare(&ft,&live_effects);
-        ge = !genv_idle(); controller_pitch = mi_pitch()*65536/12;
+        mi_tick(DX_N); fm_midi_prepare(&live_effects);
+        const dual_layer_t *layer = &dual_layer[dual_layer_index];
+        uint32_t dual = performance_playback & PERFORMANCE_DUAL;
+        uint32_t split_output = dual && layer->pan_mode, right_mask = 0;
+        if (split_output && !was_split) {
+            memset(hb_right, 0, sizeof hb_right);
+            side_dc_in = side_dc_out = 0;
+        }
+        was_split = (uint8_t)split_output;
+        dx7ii_mod_t layer_b = dx7ii_modulation(layer->amem, dual && layer->has_amem, &part_b_published[part_b_index]);
+        ge = dual || !genv_idle();
+        controller_pitch = voice_bend()*65536/12;
+        mod = dx7ii_modulation(audio_amem[pcur], patch_perf[pcur].range != 0xffu, 0);
+        {
+            uint32_t performance = performance_playback;
+            if (performance & 0x10000u) {
+                uint32_t volume = slider_volume != 0xffu ? slider_volume : (performance >> 8) & 127u;
+                mod.volume = mod.volume * volume / 99u;
+                if (dual)
+                    layer_b.volume = layer_b.volume * volume / 99u;
+            }
+        }
         pl_tick(pq);                            /* the arpeggiator and the phrase, on the block */
+        update_bend_gates(patch_perf[pcur].bend_mode, 0);
+        if (dual) {
+            update_bend_gates((layer->amem[6] >> 4) & 3u, 1);
+            advance_pan_envelope(layer);
+        }
         start = fm1_ticks(); parts.control += start-tick;
         for (i = 0; i < m; i++)
             mono[i] = 0;
+        if (split_output)
+            for (i = 0; i < m; i++) right[i] = 0;
 #ifdef FM_CPU1
         {
             int32_t gain0[NV] = {0}, gain1[NV] = {0};
             uint32_t active = 0;
             for (v = 0; v < NV; v++) {
                 if (!dxv[v].on) continue;
-                dxv[v].bright = midi_brightness; dxv[v].controller_vibrato = midi_vibrato;
-                dxv[v].controller_bias = midi_bias; dxv[v].controller_mutes = opmute;
+                prepare_performance_voice(v, &mod, &layer_b, layer);
                 gain0[v] = genv[v].g >> 12;
                 genv_block(v); gain1[v] = genv[v].g >> 12;
+                if (dual) {
+                    int32_t gain = (int32_t)layer_gain(vst[v].layer, layer, &mod, &layer_b);
+                    gain0[v] = (gain0[v] * gain) >> 15;
+                    gain1[v] = (gain1[v] * gain) >> 15;
+                }
                 if (!dx_playing(&dxv[v]) || genv[v].st == GS_OFF) { dxv[v].on = 0; continue; }
+                if (split_output && vst[v].layer) right_mask |= 1u << v;
                 active |= 1u << v; lit |= 1u << v;
             }
-            fm_cpu1_render(dxv,mono,active,gain0,gain1,ge,controller_pitch,os,dx_peg_off);
+            if (split_output)
+                fm_cpu1_render_split(dxv, mono, right, right_mask, active, gain0, gain1, ge,
+                                     controller_pitch, os, dx_peg_off);
+            else
+                fm_cpu1_render(dxv,mono,active,gain0,gain1,ge,controller_pitch,os,dx_peg_off);
         }
 #else
         for (v = 0; v < NV; v++) {
@@ -1336,8 +2263,7 @@ static void app_audio(int32_t *out, uint32_t n)
             uint32_t lg = DX_LG_N+os;
             if (!dxv[v].on)
                 continue;
-            dxv[v].bright = midi_brightness; dxv[v].controller_vibrato = midi_vibrato;
-            dxv[v].controller_bias = midi_bias; dxv[v].controller_mutes = opmute;
+            prepare_performance_voice(v, &mod, &layer_b, layer);
             /* the carriers are done, or the global envelope has closed over them: either way the
              * voice is free again. The envelope is always run, even when it is doing nothing, so
              * that turning it up under a held note finds it where the note left it. */
@@ -1355,12 +2281,19 @@ static void app_audio(int32_t *out, uint32_t n)
             {   /* one voice on its own, then faded in as it is added. The gain is interpolated
                  * across the block, because a block is 0.7 ms and a step every 0.7 ms is audible;
                  * it is carried shifted up by lg so the step divides without a division. */
-                int32_t g = g0 << lg, dg = (genv[v].g >> 12) - g0;
+                int32_t g1 = genv[v].g >> 12;
+                if (dual) {
+                    int32_t gain = (int32_t)layer_gain(vst[v].layer, layer, &mod, &layer_b);
+                    g0 = (g0 * gain) >> 15;
+                    g1 = (g1 * gain) >> 15;
+                }
+                int32_t g = g0 << lg, dg = g1 - g0;
                 for (i = 0; i < m; i++)
                     one[i] = 0;
                 dx_compute(&dxv[v], one, controller_pitch);
                 for (i = 0; i < m; i++) {
-                    mono[i] += ((one[i] >> 8) * (g >> lg)) >> 4;
+                    int32_t *destination = split_output && vst[v].layer ? right : mono;
+                    destination[i] += ((one[i] >> 8) * (g >> lg)) >> 4;
                     g += dg;
                 }
             }
@@ -1371,9 +2304,25 @@ static void app_audio(int32_t *out, uint32_t n)
         else
             for (i = 0; i < DX_N; i++)
                 mono[i] >>= OUT_SHIFT - 8;      /* Q23: the 8 bits under Q15 are kept */
+        if (split_output) {
+            if (os)
+                hb_down_with_history(right, hb_right);
+            else
+                for (i = 0; i < DX_N; i++) right[i] >>= OUT_SHIFT - 8;
+            /* Process the stereo centre through FM Lab's shared effects. Restore the DC-blocked dry separation later. */
+            for (i = 0; i < DX_N; i++) {
+                int32_t a = mono[i], b_sample = right[i];
+                int32_t side = (a - b_sample) >> 1;
+                int64_t fb = (int64_t)side_dc_out * 32610;
+                side_dc_out = sat24(side - side_dc_in + (int32_t)((fb + (fb < 0 ? 32767 : 0)) >> 15));
+                side_dc_in = side;
+                right[i] = side_dc_out;
+                mono[i] = (a + b_sample) >> 1;
+            }
+        }
         tick = fm1_ticks(); parts.synth += tick-start; start = tick;
         for (i = 0; i < DX_N; i++) {
-            int32_t s = mono[i];
+            int32_t s = dual ? mono[i] : (int32_t)(((int64_t)mono[i] * mod.volume) >> 15);
             /* a ~34 Hz high pass. The feedback truncates towards zero: >> would floor it, and a
              * negative state then feeds itself exactly back and the offset sits there for ever. */
             int64_t fb = (int64_t)dc_y * 32610;
@@ -1391,23 +2340,9 @@ static void app_audio(int32_t *out, uint32_t n)
             }
             if (crush_sh) {                     /* BIT DEPTH: rounded to the coarser step, against full
                                                  * scale, as an old DAC would. The voices only: the
-                                                 * filter and the effects after it stay smooth. */
+                                                 * effects after them stay smooth. */
                 uint32_t sh = crush_sh;
                 y = sat24((int32_t)(((int64_t)y + ((int64_t)1 << (sh - 1u))) >> sh) << sh);
-            }
-            if (ft.type) {                      /* the filter, on the finished sound, so the spectrum
-                                                 * shows what it did. A state-variable filter in the
-                                                 * Zavalishin form: stable however it is turned, and
-                                                 * one pass gives all three of its outputs. */
-                int32_t x = y, v3 = x - f_ic2, v1, v2;
-                v1 = (int32_t)(((int64_t)ft.a1 * f_ic1 + (int64_t)ft.a2 * v3) >> 30);
-                v2 = f_ic2 + (int32_t)(((int64_t)ft.a2 * f_ic1 + (int64_t)ft.a3 * v3) >> 30);
-                f_ic1 = 2 * v1 - f_ic1;
-                f_ic2 = 2 * v2 - f_ic2;
-                x = ft.type == 1u ? v2 :
-                    ft.type == 2u ? (int32_t)(((int64_t)ft.k * v1) >> 30) :
-                    x - (int32_t)(((int64_t)ft.k * v1) >> 30) - v2;
-                y = sat24(x);
             }
             if (sp_want)
                 sp_feed(y >> 8);                /* the analyser's tap, before the effects: Q15 */
@@ -1415,6 +2350,11 @@ static void app_audio(int32_t *out, uint32_t n)
         }
         tick = fm1_ticks(); parts.post += tick-start; start = tick;
         fx_run(xf,mono,one);
+        if (split_output)
+            for (i = 0; i < DX_N; i++) {
+                mono[i] = sat24(mono[i] + right[i]);
+                one[i] = sat24(one[i] - right[i]);
+            }
         tick = fm1_ticks(); parts.fx += tick-start; start = tick;
         for (i = 0; clk_a > 0 && i < DX_N; i++) {   /* the click, after everything: not reverberated,
                                                      * and not in the analyser or the scope */
@@ -1423,6 +2363,14 @@ static void app_audio(int32_t *out, uint32_t n)
             one[i] += c;
             clk_ph += clk_inc;
             clk_a -= CLK_A0 / CLK_LEN;
+        }
+        if (dual && !layer->pan_mode) {
+            int32_t pan = dual_pan_position(layer);
+            int32_t left = pan > 0 ? 32768 - pan : 32768, right = pan < 0 ? 32768 + pan : 32768;
+            for (i = 0; i < DX_N; i++) {
+                mono[i] = (int32_t)(((int64_t)mono[i] * left) >> 15);
+                one[i] = (int32_t)(((int64_t)one[i] * right) >> 15);
+            }
         }
         for (i = 0; i < DX_N; i++) mi_stereo(&mono[i],&one[i]);
         if (out_mono)                           /* a mono plug hears the tip, the left: give it both
@@ -1465,9 +2413,6 @@ enum { K_NUM = 0, K_RAT, K_DET, K_MODE, K_ONOFF, K_CURVE, K_WAVE, K_ALG, K_BRK, 
        K_MS,                                    /* 0..99, said as the time it really is */
        K_MSO,                                   /* the same, and 99 of it is OFF rather than 2s */
        K_MSR,                                   /* and this one is OFF at both ends of the knob */
-       K_HZ,                                    /* the filter's cutoff, in hertz */
-       K_FTYPE,                                 /* and which of its three it is, or off */
-       K_OPWAVE,                                /* an operator's wave: SINE, or seven that are not */
        K_FXHZ,                                  /* an effect's LFO, in hertz */
        K_DLYT,                                  /* the delay's TIME, in ms */
        K_RT,                                    /* the reverb's DECAY, in seconds */
@@ -1490,8 +2435,8 @@ enum { K_NUM = 0, K_RAT, K_DET, K_MODE, K_ONOFF, K_CURVE, K_WAVE, K_ALG, K_BRK, 
 /* The handful of switches that belong to the instrument and not to the sound. They sit in their
  * own bytes rather than in the 156, because the 156 is a DX7 voice and has no room for our
  * opinions; they are saved with the octave and the rest. */
-enum { UI_SPAN = 0, UI_GATK, UI_GDEC, UI_GSUS, UI_GREL, UI_FCUT, UI_FRES, UI_FTYPE,
-       UI_FX,                                   /* the effects: MIX first, then three, each */
+enum { UI_SPAN = 0, UI_GATK, UI_GDEC, UI_GSUS, UI_GREL,
+       UI_FX = 8,                                   /* the effects: MIX first, then three, each */
        UI_GOFF = UI_FX + 4 * FX_N,              /* the global envelope switched out, its knobs kept;
                                                  * it starts out, so a patch is heard as it was made */
        UI_TEMPO,                                /* the clock, which both of them run on */
@@ -1510,10 +2455,9 @@ enum { UI_SPAN = 0, UI_GATK, UI_GDEC, UI_GSUS, UI_GREL, UI_FCUT, UI_FRES, UI_FTY
 #define FX_DEFAULTS 0, 45, 40, 70,  0, 35, 70, 40,  0, 65, 35, 60,  0, 55, 30, 10
 #define PLAY_DEFAULTS 40, 0, 0, 0, 0, 0, 0       /* 120 BPM, UP, one octave, unlatched; 1 bar, 1/16, no click */
 #define PLAY2_DEFAULTS 59, 3, 0, 78             /* 60 %, 1/16, straight, velocity 100 */
-static uint8_t ui[UI_N] = {2, 0, 50, 99, 99, 60, 0, 0, FX_DEFAULTS, 1, PLAY_DEFAULTS, PLAY2_DEFAULTS};
+static uint8_t ui[UI_N] = {2, 0, 50, 99, 99, 0, 0, 0, FX_DEFAULTS, 1, PLAY_DEFAULTS, PLAY2_DEFAULTS};
 static uint8_t midi_ui[2][UI_N];
 static volatile uint32_t midi_ui_index;
-enum { FT_OFF = 0, FT_LP, FT_BP, FT_HP };
 
 /* The ISR's copy of the global envelope. Called once a pass rather than at each of the places a
  * knob can reach those four bytes, because there are several and forgetting one would be a bug
@@ -1530,7 +2474,8 @@ static void glo_sync(void)
     uint32_t i;
     if (channel != ui[UI_MCH]) {
         channel = ui[UI_MCH];
-        fm_midi_dispatch(0xB0u+(channel ? channel-1u : 0u),120,0);
+        if (!yamaha_system_loaded())
+            fm_midi_dispatch(0xB0u+(channel ? channel-1u : 0u),120,0);
         mi_reset_input(); mi_publish(); ev_push(EV_SUSTAIN,0,0);
     }
     for (i = 0; i < G_N; i++)
@@ -1538,126 +2483,6 @@ static void glo_sync(void)
     dx_peg_off = ui[UI_POFF];                   /* and the pitch envelope's switch, likewise */
     memcpy(midi_ui[midi_ui_index ^ 1u],ui,sizeof ui);
     RING_PUBLISH(); midi_ui_index ^= 1u;
-}
-
-/* ---- the filter
- *
- * One filter, on the whole instrument's output, after everything the voice does. It is not part
- * of FM -- a DX7 has none -- and that is the reason for having it: it is the subtractive way of
- * shaping a sound, sitting right next to the FM way, so you can hear what each one is good at.
- * Take the top off a bright patch with LOW PASS and then try to get the same thing by turning a
- * modulator down: the two sound different, and why they do is most of what FM is.
- *
- * It is the instrument's, like the global envelope, so it is saved with the instrument and not
- * with the voice -- a bank saved here stays a true DX7 bank. Off, it is not running at all.
- *
- * CUTOFF is a hundred steps from 20 Hz to 20 kHz, evenly spaced in pitch: a step is a little over
- * a semitone, so five of them -- one click -- is about half an octave. RESONANCE runs Q from 0.7,
- * which is no peak at all, to 12, which is a peak 21 dB tall, on the same curve, so the low half
- * of the knob is the subtle half. The tables are tan(pi f / fs) and 1 / Q, both Q28, worked out in
- * Python because the chip has no floating point to work them out with. */
-static const uint32_t FLT_G[100] = {
-    382456, 410095, 439732, 471510, 505585, 542122, 581300, 623309,
-    668354, 716654, 768445, 823978, 883526, 947376, 1015841, 1089254,
-    1167972, 1252379, 1342887, 1439935, 1543997, 1655580, 1775228, 1903523,
-    2041090, 2188601, 2346773, 2516377, 2698240, 2893249, 3102354, 3326575,
-    3567005, 3824816, 4101266, 4397705, 4715578, 5056437, 5421948, 5813896,
-    6234196, 6684904, 7168225, 7686526, 8242347, 8838415, 9477655, 10163212,
-    10898458, 11687021, 12532795, 13439967, 14413039, 15456852, 16576618, 17777946,
-    19066880, 20449936, 21934144, 23527095, 25236996, 27072729, 29043918, 31161011,
-    33435365, 35879351, 38506477, 41331525, 44370715, 47641908, 51164833, 54961371,
-    59055893, 63475678, 68251418, 73417849, 79014534, 85086857, 91687269, 98876905,
-    106727663, 115324935, 124771237, 135191075, 146737612, 159601914, 174026051, 190322048,
-    208899987, 230310872, 255314164, 284988356, 320920423, 365548715, 422827096, 499626773,
-    609049587, 779589572, 1087210227, 1825037845,
-};
-static const uint32_t FLT_K[100] = {
-    379625063, 368921277, 358519291, 348410596, 338586923, 329040235, 319762722, 310746795,
-    301985078, 293470404, 285195806, 277154517, 269339957, 261745734, 254365636, 247193624,
-    240223832, 233450558, 226868261, 220471556, 214255211, 208214140, 202343401, 196638191,
-    191093844, 185705823, 180469722, 175381255, 170436262, 165630696, 160960626, 156422232,
-    152011801, 147725725, 143560498, 139512712, 135579056, 131756313, 128041354, 124431141,
-    120922721, 117513222, 114199857, 110979915, 107850761, 104809835, 101854651, 98982790,
-    96191903, 93479707, 90843983, 88282575, 85793388, 83374385, 81023588, 78739073,
-    76518971, 74361467, 72264795, 70227240, 68247135, 66322861, 64452843, 62635551,
-    60869499, 59153242, 57485377, 55864537, 54289399, 52758672, 51271106, 49825482,
-    48420619, 47055367, 45728609, 44439259, 43186264, 41968598, 40785265, 39635297,
-    38517753, 37431719, 36376306, 35350651, 34353916, 33385284, 32443963, 31529183,
-    30640197, 29776276, 28936713, 28120823, 27327937, 26557408, 25808603, 25080912,
-    24373739, 23686505, 23018648, 22369621,
-};
-static const uint16_t FLT_HZ[100] = {
-    20, 21, 23, 25, 26, 28, 30, 33, 35, 37, 40, 43,
-    46, 50, 53, 57, 61, 65, 70, 75, 81, 87, 93, 100,
-    107, 114, 123, 132, 141, 151, 162, 174, 187, 200, 214, 230,
-    247, 264, 283, 304, 326, 350, 375, 402, 431, 462, 495, 531,
-    570, 611, 655, 702, 753, 807, 866, 928, 995, 1067, 1144, 1227,
-    1316, 1411, 1513, 1622, 1739, 1865, 2000, 2145, 2300, 2466, 2644, 2835,
-    3040, 3260, 3495, 3748, 4018, 4309, 4620, 4954, 5312, 5696, 6108, 6549,
-    7022, 7530, 8074, 8658, 9283, 9954, 10673, 11445, 12272, 13159, 14110, 15129,
-    16223, 17395, 18652, 20000,
-};
-static const int32_t FLT_LT[100] = {
-    -38728, -38316, -37903, -37491, -37079, -36666, -36254, -35842, -35429, -35017,
-    -34605, -34192, -33780, -33368, -32955, -32543, -32131, -31718, -31306, -30894,
-    -30481, -30069, -29657, -29244, -28832, -28420, -28007, -27595, -27183, -26770,
-    -26358, -25946, -25533, -25121, -24709, -24296, -23884, -23471, -23059, -22646,
-    -22234, -21822, -21409, -20997, -20584, -20171, -19759, -19346, -18933, -18520,
-    -18108, -17695, -17282, -16868, -16455, -16042, -15628, -15214, -14800, -14386,
-    -13971, -13556, -13141, -12725, -12309, -11892, -11475, -11056, -10637, -10217,
-    -9795, -9372, -8947, -8521, -8092, -7661, -7227, -6789, -6348, -5902,
-    -5450, -4992, -4527, -4053, -3569, -3072, -2561, -2032, -1482, -905,
-    -296, 354, 1055, 1825, 2685, 3671, 4841, 6300, 8266, 11327,
-};
-static const uint32_t FLT_EXP2[17] = {
-    65536, 68438, 71468, 74632, 77936, 81386, 84990, 88752, 92682,
-    96785, 101070, 105545, 110218, 115098, 120194, 125515, 131072,
-};
-
-/* 2^54 / d, by hand: the chip cannot divide 64 bits by anything. Called only when a knob moves. */
-static uint32_t udiv64_32(uint64_t n, uint32_t d)
-{
-    uint64_t r = 0;
-    uint32_t q = 0, i;
-    for (i = 0; i < 64u; i++) {
-        r = (r << 1) | (n >> 63);
-        n <<= 1;
-        q <<= 1;
-        if (r >= d) {
-            r -= d;
-            q |= 1u;
-        }
-    }
-    return q;
-}
-
-/* The ISR's coefficients, worked out again whenever one of the three bytes has moved:
- * a1 = 1 / (1 + g (g + k)), a2 = g a1, a3 = g a2, all Q30. */
-static void flt_config(flt_t *f, uint32_t c, uint32_t r, uint32_t t)
-{
-    uint32_t ci = c >> 8, ri = r >> 8, g, k, d, a1, a2;
-    g = FLT_G[ci]; k = FLT_K[ri];
-    if (ci < 99u) g += (uint32_t)(((int64_t)(FLT_G[ci+1u]-g)*(c & 255u)) >> 8);
-    if (ri < 99u) k = (uint32_t)((int32_t)k+
-        (int32_t)(((int64_t)((int32_t)FLT_K[ri+1u]-(int32_t)k)*(r & 255u)) >> 8));
-    d = (1u << 24)+(uint32_t)(((uint64_t)g*(g+k)) >> 32);
-    a1 = udiv64_32(1ull << 54,d);
-    a2 = (uint32_t)(((uint64_t)g*a1) >> 28);
-    f->a1 = (int32_t)a1; f->a2 = (int32_t)a2;
-    f->a3 = (int32_t)(((uint64_t)g*a2) >> 28);
-    f->k = (int32_t)(k << 2); f->type = t;
-}
-
-static void flt_sync(void)
-{
-    static uint32_t had = ~0u;
-    uint32_t c = ui[UI_FCUT] < 100u ? ui[UI_FCUT] : 99u, r = ui[UI_FRES] < 100u ? ui[UI_FRES] : 99u;
-    uint32_t t = ui[UI_FTYPE] & 3u, now = c | r << 8 | t << 16;
-    if (now == had)
-        return;
-    had = now;
-    flt_config(&fbuf[fcur ^ 1u],c*256u,r*256u,t);
-    fcur ^= 1u;
 }
 
 /* The effects' sixteen bytes, as the ISR wants them. An effect coming on has its lines cleared
@@ -1698,14 +2523,52 @@ static void fx_sync(void)
     fx_config(&xbuf[xcur ^ 1u],had); xcur ^= 1u;
 }
 
-static void fm_midi_prepare(flt_t *filter, fx_t *effects)
+/* Yamaha's CS destination numbers run from No Effect (0) to OP6 level
+ * (105). Operators are numbered in panel order, opposite the voice bytes. */
+static void apply_yamaha_sliders(uint8_t *voice)
 {
-    static flt_t live_filter;
-    static uint32_t filter_key = ~0u;
+    static const uint8_t op_offset[] = {18, 19, 20, 0, 1, 2, 3, 4, 5, 6, 7, 15, 14, 16};
+    static const uint8_t op_max[] = {31, 99, 14, 99, 99, 99, 99, 99, 99, 99, 99, 7, 3, 99};
+    static const uint8_t global_offset[] = {
+        134, 135, 142, 137, 138, 143, 139, 140,
+        126, 127, 128, 129, 130, 131, 132, 133
+    };
+    static const uint8_t global_max[] = {31, 7, 5, 99, 99, 7, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
+    uint32_t routes = yamaha_slider_routes, slider;
+    slider_portamento = slider_volume = 0xffu;
+    memset(slider_ams, 0xff, sizeof slider_ams);
+    for (slider = 0; slider < 2u; slider++, routes >>= 16) {
+        uint32_t destination = routes & 127u, cc = (routes >> 8) & 31u, value;
+        if (!slider && patch_perf[pcur].range != 0xffu && (audio_amem[pcur][34] & 8u) &&
+            (mi_audio.active[0] & (1u << 4)))
+            cc = 4u;
+        if (!destination || !cc || !(mi_audio.active[0] & (1u << cc)))
+            continue;
+        value = mi_audio.value[cc];
+        if (destination == 1u)
+            slider_volume = (uint8_t)((value * 99u + 63u) / 127u);
+        else if (destination >= 5u && destination <= 20u) {
+            uint32_t parameter = destination - 5u;
+            voice[global_offset[parameter]] = (uint8_t)((value * global_max[parameter] + 63u) / 127u);
+        } else if (destination == 21u)
+            slider_portamento = (uint8_t)((value * 99u + 63u) / 127u);
+        else if (destination >= 22u && destination <= 105u) {
+            uint32_t parameter = (destination - 22u) / 6u;
+            uint32_t op = 5u - (destination - 22u) % 6u;
+            if (op_offset[parameter] == 14u)
+                slider_ams[op] = (uint8_t)((value * 7u + 63u) / 127u);
+            else if (!(opmute >> op & 1u) || op_offset[parameter] != 16u)
+                voice[21u * op + op_offset[parameter]] = (uint8_t)((value * op_max[parameter] + 63u) / 127u);
+        }
+    }
+}
+
+static void fm_midi_prepare(fx_t *effects)
+{
     uint8_t fx_values[16];
     const uint8_t *u = midi_ui[midi_ui_index];
     static const uint8_t none[G_N] = {0,50,99,99};
-    uint32_t i, c, r, key;
+    uint32_t i;
     memcpy(midi_voice,pbuf[pcur],sizeof midi_voice);
     for (i = 0; i < 6u; i++) {
         uint32_t op = 5u-i, at = op*21u;
@@ -1718,9 +2581,10 @@ static void fm_midi_prepare(flt_t *filter, fx_t *effects)
     midi_voice[137] = (uint8_t)mi_value(32,midi_voice[137],0,99);
     midi_voice[139] = (uint8_t)mi_value(33,midi_voice[139],0,99);
     midi_voice[140] = (uint8_t)mi_value(34,midi_voice[140],0,99);
+    apply_yamaha_sliders(midi_voice);
     if (memcmp(midi_voice_seen,midi_voice,sizeof midi_voice)) {
         for (i = 0; i < NV; i++)
-            if (dxv[i].on) dx_update(&dxv[i],midi_voice,tnote(vst[i].note),vst[i].vel);
+            if (dxv[i].on && !vst[i].layer) dx_update(&dxv[i],midi_voice,tnote(vst[i].note),vst[i].vel);
         memcpy(midi_voice_seen,midi_voice,sizeof midi_voice);
     }
     midi_brightness = mi_value(MI_BRIGHTNESS,0,-65536,65536)*1024;
@@ -1728,11 +2592,6 @@ static void fm_midi_prepare(flt_t *filter, fx_t *effects)
     midi_bias = mi_value(51,0,-65536,65536)*512;
     for (i = 0; i < G_N; i++)
         g_live[i] = u[UI_GOFF] ? none[i] : (uint8_t)mi_value(35u+i,u[UI_GATK+i],0,99);
-    c = (uint32_t)mi_value(MI_CUTOFF,u[UI_FCUT]*256,0,99*256);
-    r = (uint32_t)mi_value(MI_RESONANCE,u[UI_FRES]*256,0,99*256);
-    key = c | r << 15 | (u[UI_FTYPE] & 3u) << 30;
-    if (key != filter_key) { flt_config(&live_filter,c,r,u[UI_FTYPE]); filter_key = key; }
-    *filter = live_filter;
     for (i = 0; i < 16u; i++) fx_values[i] = (uint8_t)mi_value(fm_midi_fx_targets[i],u[UI_FX+i],0,99);
     fx_config(effects,fx_values);
     effects->ch_mix = mi_value(MI_CHORUS,u[UI_FX]*16384/99,0,16384);
@@ -1743,70 +2602,16 @@ static void fm_midi_prepare(flt_t *filter, fx_t *effects)
                   (effects->dl_mix ? 4u : 0u) | (effects->rv_mix ? 8u : 0u);
 }
 
-/* What the filter does to a frequency, for drawing it. The filter is the analogue one put through
- * the bilinear transform, so what it does at f is exactly what the analogue one does at the warped
- * frequency w = tan(pi f / fs) / g -- no approximation. pos is where f is on the cutoff knob's own
- * grid, Q8, so the drawing and the knob agree by construction; below 20 Hz it carries on along the
- * line, which is what tan does down there. */
-static int32_t flt_lt(int32_t pos)              /* log2 tan(pi f / fs), Q12 */
-{
-    int32_t i, fr;
-    if (pos < 0)
-        return FLT_LT[0] + (int32_t)(((int64_t)(FLT_LT[1] - FLT_LT[0]) * pos) >> 8);
-    if (pos >= 99 * 256)
-        return FLT_LT[99];
-    i = pos >> 8;
-    fr = pos & 255;
-    return FLT_LT[i] + (((FLT_LT[i + 1] - FLT_LT[i]) * fr) >> 8);
-}
-
-static int32_t lg64(uint64_t x)                 /* log2, Q8 */
-{
-    uint32_t sh = 0;
-    while (x >> 31) {                           /* sp_log2_q8 cannot take the top bit */
-        x >>= 1;
-        sh++;
-    }
-    return (int32_t)(sp_log2_q8((uint32_t)x) + (sh << 8));
-}
-
-/* The gain at pos, in sixteenths of a dB. W is w squared, Q16; with it the three responses are
- * 1, k^2 W and W^2, each over (1 - W)^2 + k^2 W. Seven octaves either side is 84 dB down even at
- * the gentlest slope, which is well off the bottom of every plot. */
-static int32_t flt_db16(int32_t pos, uint32_t c, uint32_t r, uint32_t t)
-{
-    int32_t u = 2 * (flt_lt(pos) - FLT_LT[c < 100u ? c : 99u]), n;
-    uint32_t fr, m, W, kq, kk;
-    uint64_t den, num;
-    int64_t d1;
-    if (u > 14 * 4096) u = 14 * 4096;
-    if (u < -14 * 4096) u = -14 * 4096;
-    n = u >> 12;
-    fr = (uint32_t)u & 4095u;
-    m = FLT_EXP2[fr >> 8] + (((FLT_EXP2[(fr >> 8) + 1u] - FLT_EXP2[fr >> 8]) * (fr & 255u)) >> 8);
-    W = n >= 0 ? m << n : m >> -n;
-    kq = FLT_K[r < 100u ? r : 99u] >> 12;      /* Q16 */
-    kk = (kq * kq) >> 16;
-    d1 = (int64_t)65536 - (int64_t)W;
-    den = (uint64_t)(d1 * d1) + (uint64_t)kk * W;
-    num = t == FT_LP ? 1ull << 32 : t == FT_BP ? (uint64_t)kk * W : (uint64_t)W * W;
-    if (!num)
-        num = 1u;
-    return ((lg64(num) - lg64(den)) * 12330) >> 16;   /* 10 log10(2) * 16 / 256 */
-}
-
 typedef struct {
     const char *name;
     const char *knob;                           /* six characters for the legend, or 0 for name */
     uint8_t where, idx, max, kind;
 } param_t;
-#define OPB_WAVE 21u                            /* the one operator byte past its 21: the wave */
 
 static const param_t PG_OP[] = {
     {"LEVEL",  0, P_OP, 16, 99, K_NUM},         /* how loud -- or, on a modulator, how much it modulates */
     {"RATIO",  0, P_OP, 18, 36, K_RAT},         /* coarse and fine, said as the one number they mean */
     {"DETUNE", 0, P_OP, 20, 14, K_DET},
-    {"WAVE",   0, P_OP, OPB_WAVE, DX_NWAVE - 1u, K_OPWAVE},   /* not in the operator's 21: see p_at */
     {"MODE",   0, P_OP, 17, 1,  K_MODE},
     {"COARSE", 0, P_OP, 18, 31, K_NUM},         /* the two bytes RATIO says in one number */
     {"FINE",   0, P_OP, 19, 99, K_NUM},
@@ -1821,7 +2626,7 @@ static const param_t PG_OP[] = {
 };
 /* A M SENS is the one row in this table reached by name from somewhere else -- a tap of LFO puts
  * it under the first knob -- so where it sits is not free to change. */
-#define PG_OP_AMS 8u
+#define PG_OP_AMS 7u
 /* ---- the envelope, said twice
  *
  * The DX7 gives an operator four segments, each a rate and the level it is heading for. It is the
@@ -1920,7 +2725,7 @@ static const param_t PG_GLO[] = {
      * slower rate, and fold as the old samplers and sound cards did: 32K the first digital
      * keyboards, 22K and 11K the early computers, 8K the telephone. */
     {"SAMPLE RATE",  "S RATE", P_UI, UI_SRATE, SR_N - 1u, K_SRATE},
-    /* the voices cut to fewer bits before the filter and the effects: 16 is the CD, 12 the DX7's
+    /* the voices cut to fewer bits before the effects: 16 is the CD, 12 the DX7's
      * DAC and the '80s samplers, 8 the home computers before them */
     {"BIT DEPTH",    "BITS",   P_UI, UI_BITS, 3, K_BITS},
     /* the last thing before the jack: MONO is left and right summed onto both, for a mono plug,
@@ -1943,13 +2748,7 @@ static const param_t PG_PEG[] = {
     {"P RATE 4",  "RATE 4",  P_G, 129, 99, K_NUM},
     {"P LEVEL 4", "LVL 4",   P_G, 133, 99, K_PLVL},
 };
-/* the filter, and how far across the spectrum it is drawn on: the spectrum screen's four knobs */
-static const param_t PG_FLT[] = {
-    {"CUTOFF",    "CUT",  P_UI, UI_FCUT,  99, K_HZ},
-    {"RESONANCE", "RESO", P_UI, UI_FRES,  99, K_NUM},
-    {"TYPE",      0,      P_UI, UI_FTYPE, 3,  K_FTYPE},
-    {"SPECTRUM",  "SPAN", P_UI, UI_SPAN,  SP_NSPAN - 1u, K_SPAN},
-};
+static const param_t SPECTRUM_SPAN = {"SPECTRUM", "SPAN", P_UI, UI_SPAN, SP_NSPAN - 1u, K_SPAN};
 /* the effects, four to a bank and one bank each, MIX first: the knob that says whether it is on */
 static const param_t PG_EFX[] = {
     {"MIX",       0,        P_UI, UI_FX + 0,  99, K_NUM},
@@ -2074,10 +2873,8 @@ static uint8_t stc;                             /* the step view's cursor */
  * so the black keys go on playing. The screen stays as it was: the effects come after the
  * analyser's tap, so the spectrum and the wave show the sound going into them.
  *
- * The filter is not under a button at all. It lives on the spectrum screen, whose four knobs are
- * CUTOFF, RESONANCE, TYPE and the spectrum's own span whenever nothing else has them -- because
- * the sound it is cutting is the one place you can watch it work. */
-static uint32_t home_flt(void)                  /* the spectrum screen, with the filter under the knobs */
+ */
+static uint32_t home_spectrum(void)
 {
     return page == PAGE_HOME && bank == 1u && focus == FOC_OFF;
 }
@@ -2085,10 +2882,10 @@ static uint32_t home_flt(void)                  /* the spectrum screen, with the
 /* what knob e moves while focused, or 0 for "this knob does nothing" */
 static const param_t *focus_at(uint32_t e)
 {
-    if (home_flt())
-        return e < 4u ? &PG_FLT[e] : 0;
+    if (home_spectrum())
+        return e == 3u ? &SPECTRUM_SPAN : 0;
     if (focus == FOC_EDIT)
-        return e < 4u ? &PG_OP[e] : 0;          /* LEVEL RATIO DETUNE WAVE */
+        return e < 4u ? &PG_OP[e] : 0;          /* LEVEL RATIO DETUNE MODE */
     if (focus == FOC_ENV)                       /* ATTACK DECAY SUSTAIN RELEASE, of one of the
                                                  * operators or of the whole voice */
         return e < 4u ? (gsel == 2u ? &PG_PEG[pit_pg * 4u + e] : gsel ? &PG_GEG[e] : &PG_EG[e]) : 0;
@@ -2170,12 +2967,6 @@ static uint32_t eg_pit(void)                    /* the pitch envelope is the one
 static uint32_t lfo_glo(void)
 {
     return gsel == 1u && focus == FOC_LFO && page == PAGE_HOME;
-}
-
-static uint32_t flt_shown(void)                 /* the filter's curve: always, over the spectrum,
-                                                 * which is where it lives -- flat when it is off */
-{
-    return bank == 1u;
 }
 
 /* ---- a click, and what it is worth
@@ -2279,7 +3070,7 @@ static int glo_diagnostics(void)
 /* ---- the four knobs on HOME
  *
  * The algorithm diagram and the wave are the screens you look at while listening, and neither had
- * anything under the knobs. (The spectrum has: the filter's, below.) Balancing the operators against each other is most of
+ * anything under the knobs. Balancing the operators against each other is most of
  * what making an FM sound is, so that is what they do: four operators at a time, levels or ratios.
  * Turn one with a note held and you watch its box fill as you hear it change, which is the whole
  * loop in one gesture.
@@ -2340,8 +3131,8 @@ static void sel_step(int32_t d)
         stc = wrap_n((int32_t)stc + d, 16u << ui[UI_BARS]);
         return;
     }
-    if (home_flt())
-        return;                                 /* one filter: there is no next one */
+    if (home_spectrum())
+        return;                                 /* the spectrum only has SPAN */
     if (focus != FOC_OFF && page == PAGE_HOME)
         foc_step(d);
     else if (page == PAGE_HOME)
@@ -2399,7 +3190,11 @@ static int op_key(uint32_t k)
  * a hold copies the side you are on over the other one -- a place to come back to before you start
  * changing things. Plain HOME, with nothing focused, is for playing, so there it is an F#5. */
 #define AB_KEY 25u                              /* F#5 */
-#define MIDI_TX (ui[UI_MCH] ? ui[UI_MCH] - 1u : 0u)   /* the channel the keys send on */
+static uint8_t midi_tx_channel(void)
+{
+    return yamaha_system_loaded() ? companion_store.system[SYCED_MIDI_TX] & 15u :
+           ui[UI_MCH] ? (uint8_t)(ui[UI_MCH] - 1u) : 0u;
+}
 #define ab_point() (page != PAGE_HOME || focus != FOC_OFF)
 static uint32_t ab_t;                           /* when it went down, or 0 */
 static uint8_t ab_long;                         /* ..and the hold has already copied */
@@ -2410,12 +3205,28 @@ static uint8_t ab_long;                         /* ..and the hold has already co
 static uint8_t pc_bank;                         /* the last bank select heard */
 static void pc_send(uint32_t vi)
 {
+    uint8_t channel = midi_tx_channel();
+    if (!midi_tx_enabled())
+        return;
+    if (yamaha_system_loaded()) {
+        const uint8_t *system = companion_store.system;
+        uint32_t mode = system[SYCED_PC_TX_MODE], program;
+        if (!mode || vi < DX_NVOICES)
+            return;
+        program = (vi - DX_NVOICES) % (2u * BANK_V);
+        if (mode == 2u)
+            program = system[SYCED_PROGRAM_MAP + program] & 127u;
+        else if ((vi - DX_NVOICES) / BANK_V >= CARTRIDGE_PAIR)
+            program += 64u;
+        midi_send(0xC0u | channel, program, 0);
+        return;
+    }
     if (vi < DX_NVOICES) {
-        midi_send(0xB0u | MIDI_TX, 0, 0);
-        midi_send(0xC0u | MIDI_TX, vi, 0);
+        midi_send(0xB0u | channel, 0, 0);
+        midi_send(0xC0u | channel, vi, 0);
     } else {
-        midi_send(0xB0u | MIDI_TX, 0, 1u + (vi - DX_NVOICES) / BANK_V);
-        midi_send(0xC0u | MIDI_TX, (vi - DX_NVOICES) % BANK_V, 0);
+        midi_send(0xB0u | channel, 0, 1u + (vi - DX_NVOICES) / BANK_V);
+        midi_send(0xC0u | channel, (vi - DX_NVOICES) % BANK_V, 0);
     }
 }
 
@@ -2445,8 +3256,6 @@ static int32_t bank_jump(uint32_t at, int32_t enc, int voices)
  * single carrier: block 5 is the one that silences it, and carriers() puts that carrier at index 5.) */
 static uint32_t p_at(const param_t *p)          /* where this parameter lives in the voice */
 {
-    if (p->where == P_OP && p->idx == OPB_WAVE)  /* the waves are after the DX7's 156, one a byte */
-        return DX_WAVE + opsel;
     return p->where == P_OP ? (uint32_t)opsel * 21u + p->idx : p->idx;
 }
 
@@ -2461,9 +3270,6 @@ static const char *const WAVE[] = {"TRIANGLE", "SAW DOWN", "SAW UP", "SQUARE", "
  * directly above to say the rest */
 static const char *const WAVE_S[] = {"TRI", "SAWD", "SAWU", "SQR", "SINE", "S/H"};
 static const char *const CURVE[] = {"-LIN", "-EXP", "+EXP", "+LIN"};
-static const char *const OPWAVE[DX_NWAVE] = {"SINE", "HALF SINE", "ABS SINE", "QUARTER",
-                                             "ALT SINE", "CAMEL", "SQUARE", "SAW"};
-static const char *const FTYPE[] = {"OFF", "LOW PASS", "BAND PASS", "HIGH PASS"};
 static const char *const APAT[] = {"UP", "DOWN", "UP/DOWN", "RANDOM", "AS PLAYED"};
 static const char *const ARATE[] = {"1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"};
 static const char NOTE_NAME[12][3] = {"C ", "C#", "D ", "D#", "E ", "F ", "F#", "G ", "G#", "A ", "A#", "B "};
@@ -2615,8 +3421,6 @@ static void fm_midi_touch(const param_t *p)
     if (p->where == P_UI) {
         if (p->idx >= UI_FX && p->idx < UI_FX+16u) target = fm_midi_fx_targets[p->idx-UI_FX];
         else if (p->idx >= UI_GATK && p->idx <= UI_GREL) target = 35u+p->idx-UI_GATK;
-        else if (p->idx == UI_FCUT) target = MI_CUTOFF;
-        else if (p->idx == UI_FRES) target = MI_RESONANCE;
     } else if (p->where == P_OP) {
         if (p->idx == 16u) target = 13u+5u-opsel;
         else if (p->idx == 18u) target = 19u+5u-opsel;
@@ -2639,8 +3443,6 @@ static void p_turn(const param_t *p, int32_t enc)
         return;
     }
     v = (int32_t)*p_ref(p) + (p->kind == K_TIME || p->kind == K_DEC ? -enc : enc);
-    if (p->kind == K_OPWAVE || p->kind == K_FTYPE)  /* a ring, not a range: past SAW is SINE again */
-        v = ((v % ((int32_t)p->max + 1)) + (int32_t)p->max + 1) % ((int32_t)p->max + 1);
     v = v < 0 ? 0 : v > (int32_t)p->max ? (int32_t)p->max : v;
     *p_ref(p) = (uint8_t)v;
     if (p->kind == K_DEC)                       /* the second stage of the decay goes with the first */
@@ -2683,18 +3485,6 @@ static uint32_t putval(char *s, uint32_t i, const param_t *p, uint32_t v)
     case K_STEREO: return put(s, i, v ? "MONO" : "STEREO");
     case K_CURVE: return put(s, i, CURVE[v & 3u]);
     case K_WAVE: return put(s, i, WAVE[v < 6u ? v : 0]);
-    case K_FTYPE: return put(s, i, FTYPE[v & 3u]);
-    case K_OPWAVE: return put(s, i, OPWAVE[v & 7u]);
-    case K_HZ: {                                /* three figures, which is all a hundred steps need */
-        uint32_t hz = FLT_HZ[v < 100u ? v : 99u];
-        if (hz < 1000u) { i = putn(s, i, hz, 1); return put(s, i, "HZ"); }
-        i = putn(s, i, hz / 1000u, 1);
-        s[i++] = '.';
-        s[i++] = (char)('0' + (hz / 100u) % 10u);
-        if (hz < 10000u)
-            s[i++] = (char)('0' + (hz / 10u) % 10u);
-        return put(s, i, "KHZ");
-    }
     case K_FXHZ: {                              /* 0.05HZ, 1.2HZ, 10HZ */
         uint32_t c = FX_RATE[v < 100u ? v : 99u];
         i = putn(s, i, c / 100u, 1);
@@ -3129,17 +3919,14 @@ static void alg_eg_build(void)
     eg_shape(&e, 0, a_bw - 3, alg_hold(), 1, alg_ex, alg_el);
 }
 
-/* One cycle of a wave, w columns wide, centred on row cy and reaching a rows either side of it,
- * drawn as a line: each column runs from where the last one ended to where this one is, so a SQUARE
- * gets its two upright edges and a SAW its drop. axis 0: no centre line. Read from dx_wave itself,
- * so it is the shape the engine plays and not a drawing of one. */
-static void alg_wave(int32_t x, int32_t cy, int32_t w, int32_t a, uint32_t wave, uint16_t line, uint16_t axis)
+/* Draw one cycle of the operator sine, scaled by its output level. */
+static void alg_wave(int32_t x, int32_t cy, int32_t w, int32_t a, uint16_t line, uint16_t axis)
 {
     int32_t c, py = cy;
     if (axis)
         cv_rect(x, cy, w, 1, axis);
     for (c = 0; c < w; c++) {
-        int32_t v = dx_wave((int32_t)(((uint32_t)c << 24) / (uint32_t)w), (int)wave);
+        int32_t v = dx_sin((int32_t)(((uint32_t)c << 24) / (uint32_t)w));
         int32_t yy = cy - (int32_t)(((int64_t)v * a + (1 << 23)) >> 24), lo = yy, hi = yy;
         if (c) {
             if (py < lo) lo = py;
@@ -3179,7 +3966,7 @@ static uint16_t op_hue(uint32_t op, uint32_t t)
  * give even that fifteen rows -- so there is always room for a curve. */
 static void alg_box(int32_t x, int32_t y, uint32_t op, int sel)
 {
-    uint32_t off = (opmute >> op) & 1u, wave = edit[DX_WAVE + op] & 7u;
+    uint32_t off = (opmute >> op) & 1u;
     int wshape = focus == FOC_EDIT && page == PAGE_HOME && op == opsel;
     int shape = focus == FOC_ENV && !eg_glo() && op == opsel;
     uint16_t frame = off ? RGB(70, 70, 70) : op_hue(op, 105u);
@@ -3223,7 +4010,7 @@ static void alg_box(int32_t x, int32_t y, uint32_t op, int sel)
             cv_rect(x + 1 + c, y + cy[c], 1, a_bh - 1 - cy[c], c < px ? walked : solid);
     } else if (wshape) {
         int32_t a = ((a_bh - 5) / 2) * (int32_t)edit[op * 21u + 16u] / 99;
-        alg_wave(x + 1, y + a_bh / 2, w, a < 1 ? 1 : a, wave,
+        alg_wave(x + 1, y + a_bh / 2, w, a < 1 ? 1 : a,
                  off ? RGB(110, 110, 110) : op_hue(op, 255u), off ? RGB(48, 48, 48) : op_hue(op, 70u));
     } else {
         int32_t fw = w * (int32_t)(off ? 0u : op_now(op)) / 255;
@@ -3233,10 +4020,6 @@ static void alg_box(int32_t x, int32_t y, uint32_t op, int sel)
         if (fw > 0) {
             cv_rect(x + 1, y + 1, fw, a_bh - 2, op_hue(op, 140u));
             cv_rect(x + fw - 1, y + 1, 2, a_bh - 2, op_hue(op, 255u));
-        }
-        if (wave && !shape) {                   /* not a sine: say so in the corner, small */
-            int32_t mw = w - 4 < 9 ? w - 4 : 9;
-            alg_wave(x + 2, y + a_bh - 5, mw, 2, wave, off ? RGB(110, 110, 110) : C_WHITE, 0);
         }
     }
     if (a_fb >> op & 1u) {                      /* the feedback loop, round the right-hand side,
@@ -3347,7 +4130,6 @@ static uint32_t sp_hz(uint32_t note)
     return ((uint32_t)SP_NOTE_HZ[note % 12u] << (note / 12u)) >> 8;
 }
 
-#define C_FLT RGB(110, 200, 160)                /* the filter's curve over the spectrum */
 
 static void draw_spectrum(void)
 {
@@ -3389,24 +4171,6 @@ static void draw_spectrum(void)
         }
         if (sp_pk[c] > h)
             cv_rect((int32_t)c, (int32_t)(SP_H - sp_pk[c]), 1, 1, C_ACC);
-    }
-    /* The filter's own curve over what it is doing to the sound, on the spectrum's scale and its
-     * linear axis, with the filter's 0 dB on the -24 dB line so a resonant peak has room above it.
-     * Partials under the slope are the ones it is taking away. Its own colour, because lilac is
-     * already the peaks. */
-    if (flt_shown()) {
-        uint32_t t = ui[UI_FTYPE];
-        int32_t prev = 0, l20 = (int32_t)sp_log2_q8(20u * 16u);
-        for (c = 0; c < 240u; c++) {
-            uint32_t f16 = (2u * c + 1u) * span * 8u / 240u;      /* the column's middle, in Hz/16 */
-            int32_t pos = (((int32_t)sp_log2_q8(f16) - l20) * 2543) >> 8;   /* 99 / log2(1000) */
-            int32_t db = t ? flt_db16(pos, ui[UI_FCUT], ui[UI_FRES], t) : 0;
-            int32_t yy = (int32_t)(SP_H / 3u) - db * (int32_t)SP_H / SP_RANGE;
-            yy = yy < 0 ? 0 : yy > (int32_t)SP_H - 2 ? (int32_t)SP_H - 2 : yy;
-            if (c)
-                cv_line((int32_t)c - 1, prev, (int32_t)c, yy, C_FLT);
-            prev = yy;
-        }
     }
     /* The two things you have to know to read it, written on it: the note the ruler belongs to,
      * and how far across the screen reaches. */
@@ -3897,13 +4661,6 @@ static void draw_lfo_plot(int32_t y, int32_t h)
     cv_blit(0, (uint32_t)y);
 }
 
-/* ---- the filter, drawn
- *
- * Its response, on the axis the ear uses: 20 Hz to 20 kHz evenly by octave, +24 dB to -48 dB, with
- * 100 Hz, 1 kHz and 10 kHz marked. The line across is 0 dB -- what goes through untouched -- and
- * the upright one is where CUTOFF is. Off, it is that flat line and nothing else, which is exactly
- * what off does. The curve is the filter's own arithmetic rather than a sketch of a filter, so a
- * resonant peak is as tall here as it is in the sound. */
 /* The envelope to draw: the live one if this operator is sounding, otherwise one built the way a
  * note at middle C would build it, so the page is never blank. The shape always comes from `edit`,
  * so a switched-off operator still shows the envelope it would have -- but it gets no marker,
@@ -4074,7 +4831,7 @@ static void draw_home_title(void)
     char s[32];
     uint32_t i;
     if (focus == FOC_OFF)
-        i = put(s, 0, home_flt() ? "FILTER" : bank == 2u ? "SCOPE" : APP_NAME);
+        i = put(s, 0, home_spectrum() ? "SPECTRUM" : bank == 2u ? "SCOPE" : APP_NAME);
     else if (focus == FOC_FX)
         i = put(s, 0, "FX MIX");
     else if (eg_glo())
@@ -4205,7 +4962,7 @@ static void draw_legend(void)
     for (e = 0; e < 4u; e++) {
         const char *s = 0;
         char buf[8];
-        if ((focus != FOC_OFF && page == PAGE_HOME) || home_flt()) {
+        if ((focus != FOC_OFF && page == PAGE_HOME) || home_spectrum()) {
             const param_t *p = focus_at(e);     /* one operator, four of the things it is made of */
             if (p)
                 s = p_knob(p);
@@ -4323,11 +5080,20 @@ static void draw_status(int32_t oct, uint32_t nv, uint32_t cpu, uint32_t pk)
 /* ---- the main loop */
 static void load_voice(uint32_t vi)
 {
+    edit_has_amem = 0;
+    fks_active = 0;
     if (vi < DX_NVOICES) {
         memcpy(edit, DX_VOICES[vi], 156);
-        memset(edit + DX_WAVE, 0, 6);           /* the factory voices are a DX7's: sines */
-    } else
-        dx_unpack(bankv + (vi - DX_NVOICES) * 128u, edit);
+    } else {
+        uint32_t slot = vi - DX_NVOICES, b = slot / BANK_V, i = slot % BANK_V;
+        dx_unpack(bankv + slot * 128u, edit);
+        edit_has_amem = (bank_extra[b].present >> i) & 1u;
+        if (edit_has_amem) {
+            memcpy(edit_amem, bank_extra[b].amem + i * DX7II_AMEM, DX7II_AMEM);
+            if (edit_amem[0] & 63u)
+                recall_voice_scaling(b, i);
+        }
+    }
     dx_sanitize(edit);
     modified = 0;
     opmute = 0;                                 /* a new voice arrives with all six operators on */
@@ -4373,6 +5139,18 @@ static void ab_swap(uint16_t *voice)
     uint32_t i;
     uint8_t t;
     for (i = 0; i < DX_VSZ; i++) { t = edit[i]; edit[i] = other[i]; other[i] = t; }
+    for (i = 0; i < DX7II_AMEM; i++) { t = edit_amem[i]; edit_amem[i] = other_amem[i]; other_amem[i] = t; }
+    t = edit_has_amem; edit_has_amem = other_has_amem; other_has_amem = t;
+    {
+        uint8_t index = fks_index ^ 1u, previous_active = fks_active;
+        memcpy(fks_data[index], other_fks, DX7II_FKS_BYTES);
+        memcpy(other_fks, fks_data[fks_index], DX7II_FKS_BYTES);
+        for (i = 0; i < sizeof fks_id; i++) { t = fks_id[i]; fks_id[i] = other_fks_id[i]; other_fks_id[i] = t; }
+        RING_PUBLISH();
+        fks_index = index;
+        fks_active = other_fks_active;
+        other_fks_active = previous_active;
+    }
     t = modified;   modified = other_mod;   other_mod = t;
     { uint16_t w = *voice; *voice = other_voice; other_voice = w; }
     ab ^= 1u;
@@ -4382,6 +5160,13 @@ static void ab_swap(uint16_t *voice)
 static void ab_copy(uint16_t voice)             /* this side onto the other: a place to come back to */
 {
     memcpy(other, edit, DX_VSZ);
+    memcpy(other_amem, edit_amem, DX7II_AMEM);
+    other_has_amem = edit_has_amem;
+    other_fks_active = fks_active;
+    if (other_fks_active) {
+        memcpy(other_fks, fks_data[fks_index], DX7II_FKS_BYTES);
+        memcpy(other_fks_id, fks_id, sizeof fks_id);
+    }
     other_mod = modified;
     other_voice = voice;
 }
@@ -4398,7 +5183,7 @@ static void ab_copy(uint16_t voice)             /* this side onto the other: a p
  *                                     you are playing and you choose whether to keep it
  *   F0 43 2n 09 F7 / F0 43 2n 00 F7   the host asking for either of those back
  *
- * The channel nibble is ignored on the way in and sent as 0. A bad checksum is still our message:
+ * Dump replies use the requesting device nibble. A bad checksum is still our message:
  * saying so is more use than handing it to the updater, which would only drop it.
  *
  * This runs in the main loop, from platform_poll, so a bank write stops the sound for the ~100 ms
@@ -4416,21 +5201,481 @@ static void say_bank(uint32_t b, const char *what)   /* "BANK 2 RECEIVED" */
     say(m);
 }
 
+/* Supplements precede their base dumps. Keep only the latest candidate and
+ * consume it on the next Yamaha bulk message, even if that message is bad. */
+static uint8_t pending_amem[AMEM_BYTES], pending_kind, pending_device;
+static uint8_t marked_bank, marked_device, bank_marker_pending;
+static uint32_t bank_marker_at;
+static uint32_t pending_at;
+
+static void send_supplement(uint32_t bank, uint8_t format, const char *id, uint8_t device)
+{
+    uint32_t i, count, offset = 6u;
+    bankmsg[3] = format;
+    bankmsg[2] = device;
+    if (id) {
+        memcpy(bankmsg + offset, id, 10u);
+        offset += 10u;
+    }
+    if (format == 5u || (id && id[9] == 'E')) {
+        dx7ii_unpack(edit_has_amem ? edit_amem : dx7ii_default_amem, bankmsg + offset);
+        count = DX7II_ACED;
+    } else {
+        for (i = 0; i < BANK_V; i++) {
+            const uint8_t *amem = bank_extra[bank].present & (1u << i)
+                ? bank_extra[bank].amem + i * DX7II_AMEM : dx7ii_default_amem;
+            memcpy(bankmsg + offset + i * DX7II_AMEM, amem, DX7II_AMEM);
+        }
+        count = AMEM_BYTES;
+    }
+    count += offset - 6u;
+    bankmsg[4] = count >> 7;
+    bankmsg[5] = count & 127u;
+    bankmsg[6u + count] = dx_syx_sum(bankmsg + 6, count);
+    bankmsg[7u + count] = 0xf7u;
+    say(sysex_send(bankmsg, 8u + count) ? "SEND FAILED" : "SUPPLEMENT SENT");
+}
+
+/* Yamaha TX802 Owner's Manual, p. 28. The DX7II lists the same scales.
+ * Values are the documented theoretical intervals, in millicents. Convert
+ * them to the Yamaha edit table's 1/1024-octave units on selection. */
+static const uint32_t dx7ii_temperaments[7][12] = {
+    {0, 70673, 203910, 315641, 386314, 498045, 568718, 701955, 772628, 884359, 1017596, 1088269},
+    {0, 70673, 182404, 315641, 386314, 498045, 568718, 701955, 772628, 884359, 1017596, 1088269},
+    {0, 76049, 193157, 310265, 386314, 503422, 579471, 696578, 772627, 889735, 1006843, 1082892},
+    {0, 113685, 203910, 294135, 407820, 498045, 611730, 701955, 815640, 905865, 996090, 1109775},
+    {0, 90225, 192180, 294135, 390225, 498045, 588270, 696090, 792180, 888270, 996090, 1092180},
+    {0, 90225, 193157, 294135, 386314, 498045, 590224, 696578, 792180, 889735, 996090, 1088269},
+    {0, 94135, 196090, 298045, 392180, 501955, 592180, 698045, 796090, 894135, 1000000, 1090225}
+};
+
+static void make_factory_tuning(uint8_t *table, uint32_t selected, uint32_t key)
+{
+    uint32_t note;
+    for (note = 0; note < 128u; note++) {
+        int32_t pitch = (int32_t)note * 100000;
+        uint32_t units;
+        if (selected >= 1u && selected <= 7u) {
+            uint32_t relative = (note + 12u - key) % 12u;
+            pitch += (int32_t)dx7ii_temperaments[selected - 1u][relative] - (int32_t)relative * 100000;
+        } else if (selected == 8u) {
+            pitch += 50000;
+        } else {
+            /* Use middle C as the anchor of the compressed equal divisions. */
+            pitch = 6000000 + ((int32_t)note - 60) * (selected == 9u ? 50000 : 25000);
+        }
+        if (pitch < 0) pitch = 0;
+        units = (uint32_t)(((int64_t)pitch * 1024 + 600000) / 1200000);
+        table[2u * note] = units >> 7;
+        table[2u * note + 1u] = units & 127u;
+    }
+}
+
+#define RAM4_TUNINGS 63u
+#define RAM4_SCALINGS 32u
+#define RAM4_TUNE_SIZE 256u
+#define RAM4_SCALE_SIZE 246u
+#define RAM4_WIRE_SIZE 16960u
+static uint8_t ram4_wire[RAM4_WIRE_SIZE] __attribute__((section(".pool")));
+
+static int ram4_scaling_at(uint32_t half, uint32_t slot, uint8_t *table)
+{
+    if (half > 1u || slot >= RAM4_SCALINGS ||
+        ram4_read(1u + half, ram4_wire, RAM4_SCALINGS * RAM4_SCALE_SIZE))
+        return -1;
+    memcpy(table, ram4_wire + slot * RAM4_SCALE_SIZE, RAM4_SCALE_SIZE);
+    return 0;
+}
+
+static int ram4_tuning_at(uint32_t slot, uint8_t *table)
+{
+    if (slot >= RAM4_TUNINGS || ram4_read(0u, ram4_wire, RAM4_TUNINGS * RAM4_TUNE_SIZE))
+        return -1;
+    memcpy(table, ram4_wire + slot * RAM4_TUNE_SIZE, RAM4_TUNE_SIZE);
+    return 0;
+}
+
+static int ram4_bulk_receive(const uint8_t *p, uint32_t n, uint32_t kind)
+{
+    int scaling = kind != 0u;
+    uint32_t count = scaling ? RAM4_SCALINGS : RAM4_TUNINGS;
+    uint32_t units = scaling ? RAM4_SCALE_SIZE : RAM4_TUNE_SIZE;
+    uint32_t size = 10u + (scaling ? 2u * units : units), stride = size + 3u, row, i;
+    int rc;
+    if (n != 3u + count * stride) {
+        say("CARTRIDGE BAD LENGTH");
+        return 1;
+    }
+    if (dx7ii_cartridge_protect) {
+        say("MEMORY PROTECTED");
+        return 1;
+    }
+    for (row = 0; row < count; row++) {
+        const uint8_t *record = p + 3u + row * stride;
+        const uint8_t *body = record + 12u;
+        uint8_t *out = ram4_wire + row * units;
+        if ((((uint32_t)record[0] << 7) | record[1]) != size ||
+            memcmp(record + 2, scaling ? "LM  FKSYC" : "LM  MCRYC", 9u) ||
+            dx_syx_sum(record + 2, size) != record[size + 2u]) {
+            say("CARTRIDGE BAD RECORD");
+            return 1;
+        }
+        if (!scaling)
+            memcpy(out, body, units);
+        else
+            for (i = 0; i < units; i++) {
+                uint32_t hi = body[2u * i] - 0x30u, lo = body[2u * i + 1u] - 0x30u;
+                if (hi > 15u || lo > 15u) {
+                    say("SCALING BAD DATA");
+                    return 1;
+                }
+                out[i] = (uint8_t)((hi << 4) | lo);
+            }
+    }
+    rc = ram4_write(kind, ram4_wire, count * units);
+    say(rc == -2 ? "CARTRIDGE AREA IN USE" : rc ? "CARTRIDGE WRITE FAILED" : "CARTRIDGE STORED");
+    return 1;
+}
+
+static void ram4_bulk_send(uint8_t device, const uint8_t *id, uint32_t kind)
+{
+    int scaling = kind != 0u;
+    uint32_t count = scaling ? RAM4_SCALINGS : RAM4_TUNINGS;
+    uint32_t units = scaling ? RAM4_SCALE_SIZE : RAM4_TUNE_SIZE;
+    uint32_t size = 10u + (scaling ? 2u * units : units), stride = size + 3u, row, i;
+    if (ram4_read(kind, ram4_wire, count * units)) {
+        say("CARTRIDGE EMPTY");
+        return;
+    }
+    /* Expand in reverse order; the decoded bank and the wire frame share scratch. */
+    for (row = count; row-- > 0;) {
+        uint8_t *record = ram4_wire + 4u + row * stride, *body = record + 12u;
+        const uint8_t *from = ram4_wire + row * units;
+        for (i = units; i-- > 0;) {
+            uint8_t value = from[i];
+            if (scaling) {
+                body[2u * i] = 0x30u + (value >> 4);
+                body[2u * i + 1u] = 0x30u + (value & 15u);
+            } else
+                body[i] = value;
+        }
+        record[0] = (uint8_t)(size >> 7);
+        record[1] = (uint8_t)(size & 127u);
+        memcpy(record + 2, id, 10u);
+        record[size + 2u] = dx_syx_sum(record + 2, size);
+    }
+    ram4_wire[0] = 0xf0u;
+    ram4_wire[1] = 0x43u;
+    ram4_wire[2] = device;
+    ram4_wire[3] = 0x7eu;
+    ram4_wire[4u + count * stride] = 0xf7u;
+    say(sysex_send(ram4_wire, 5u + count * stride) ? "CARTRIDGE SEND FAILED" : "CARTRIDGE SENT");
+}
+
+static void apply_performance_tuning(void)
+{
+    const uint8_t *performance = companion_store.performance_edit;
+    uint32_t selected = performance[3], slot;
+    uint8_t index = tuning_index ^ 1u;
+    uint32_t mask = performance[0] == 1u ? 3u : 1u;
+    if (!(performance[5] & mask) || selected == 0u) {
+        tuning_active = 0;
+        return;
+    }
+    if (selected <= 10u) {
+        make_factory_tuning(tuning_data[index], selected, selected <= 4u ? performance[4] % 12u : 0u);
+    } else if (selected <= 12u) {
+        slot = selected - 11u;
+        if (!(companion_store.tuning_memory_mask & (1u << slot))) {
+            tuning_active = 0;
+            return;
+        }
+        memcpy(tuning_data[index], companion_store.tuning_memory[slot], DX7II_TUNING_BYTES);
+    } else if (ram4_tuning_at(selected - 13u, tuning_data[index])) {
+        tuning_active = 0;
+        return;
+    }
+    memcpy(tuning_id, "LM  MCRYE ", sizeof tuning_id);
+    RING_PUBLISH();
+    tuning_index = index;
+    tuning_active = 1;
+}
+
+static void leave_performance_mode(void)
+{
+    performance_mode = 0;
+    publish_yamaha_controls();
+    ev_push(EV_SOSTENUTO, 0, 0);
+    if (performance_playback & PERFORMANCE_DUAL)
+        ev_push(EV_PANIC, 0, 0);
+    performance_playback = 0;
+    performance_voice_pending = 0;
+    /* The PCED-selected tuning belongs to the performance. */
+    tuning_active = 0;
+}
+
+static uint32_t yamaha_voice_slot(uint32_t reference, uint32_t pair)
+{
+    return (reference >= 64u ? CARTRIDGE_PAIR : pair) * BANK_V + (reference & 63u);
+}
+
+static int apply_performance_voice(void)
+{
+    const uint8_t *performance = companion_store.performance_edit;
+    uint32_t reference = performance[1], shift = performance[13], volume = performance[16];
+    publish_yamaha_controls();
+    if (!(performance[9] & 1u))
+        ev_push(EV_SUSTAIN, 0, 0);
+    if (!(performance[11] & 1u))
+        ev_push(EV_SOSTENUTO, 0, 0);
+    uint32_t mode = performance[0], second = performance[2];
+    if (mode > 1u) {
+        if (performance_playback & PERFORMANCE_DUAL)
+            ev_push(EV_PANIC, 0, 0);
+        performance_playback = 0;
+        performance_voice_pending = 0;
+        apply_performance_tuning();
+        return 0;
+    }
+    if (shift > 48u) shift = 24u;
+    if (volume > 99u) volume = 99u;
+    if (mode == 1u) {
+        uint32_t slot = yamaha_voice_slot(second, performance_pair), bank = slot / BANK_V, program = slot % BANK_V;
+        uint32_t i;
+        uint8_t index = dual_layer_index ^ 1u;
+        dual_layer_t *layer = &dual_layer[index];
+        dx_unpack(bankv + slot * 128u, layer->voice);
+        dx_sanitize(layer->voice);
+        layer->has_amem = (bank_extra[bank].present >> program) & 1u;
+        memcpy(layer->amem, layer->has_amem ? bank_extra[bank].amem + program * DX7II_AMEM :
+               dx7ii_default_amem, DX7II_AMEM);
+        layer->balance = performance[15] > 100u ? 100u : performance[15];
+        layer->has_scaling = 0;
+        if (layer->amem[0] & 63u) {
+            const uint8_t *data = bank_scaling(bank);
+            for (i = 0; i < BANK_FKS_SLOTS; i++) {
+                const uint8_t *record = data + i * BANK_FKS_RECORD;
+                if (record[program / 8u] & (1u << (program % 8u))) {
+                    memcpy(layer->scaling, record + 4u, sizeof layer->scaling);
+                    layer->has_scaling = 1;
+                    break;
+                }
+            }
+            if (!layer->has_scaling && !ram4_scaling_at(bank & 1u, program, layer->scaling))
+                layer->has_scaling = 1;
+        }
+        layer->detune = performance[6] & 7u;
+        layer->pan_mode = performance[20] & 3u;
+        layer->pan_range = performance[21] > 99u ? 99u : performance[21];
+        layer->pan_source = performance[22] & 3u;
+        for (i = 0; i < 4u; i++) {
+            layer->pan_rates[i] = performance[23u + i] > 99u ? 99u : performance[23u + i];
+            layer->pan_levels[i] = performance[27u + i] > 99u ? 99u : performance[27u + i];
+        }
+        layer->tuning_mask = performance[5] & 3u;
+        RING_PUBLISH();
+        dual_layer_index = index;
+    }
+    if (mode == 1u || (performance_playback & PERFORMANCE_DUAL))
+        ev_push(EV_PANIC, 0, 0);
+    performance_playback = PERFORMANCE_ACTIVE | (mode ? PERFORMANCE_DUAL : 0u) | (volume << 8) | shift;
+    performance_voice_pending = (uint16_t)(DX_NVOICES + yamaha_voice_slot(reference, performance_pair) + 1u);
+    apply_performance_tuning();
+    return 1;
+}
+
+static int recall_performance(uint32_t program)
+{
+    const uint8_t *record;
+    uint32_t slot = program & 31u;
+    if (program >= 64u)
+        return 0;
+    if (program & 32u) {
+        if (ram4_read(3u, ram4_wire, DX7II_PMEM_BYTES))
+            return 0;
+        record = ram4_wire + slot * DX7II_PCED_BYTES;
+    } else {
+        if (!(companion_store.performance_present & 2u))
+            return 0;
+        record = companion_store.performance_memory + slot * DX7II_PCED_BYTES;
+    }
+    if (record[0] > 1u)
+        return 0;
+    memcpy(companion_store.performance_edit, record, DX7II_PCED_BYTES);
+    companion_store.performance_present |= 1u;
+    companion_dirty = 1;
+    return apply_performance_voice();
+}
+
+static int tuning_format(const uint8_t *id)
+{
+    return !memcmp(id, "LM  MCRYE", 9u) || !memcmp(id, "LM  MCRYM", 9u) ||
+           !memcmp(id, "LM  MCRYC", 9u);
+}
+
+static int fks_format(const uint8_t *id)
+{
+    return !memcmp(id, "LM  FKSYE", 9u) || !memcmp(id, "LM  FKSYC", 9u);
+}
+
+/* Keep standard DX7II setup and performance dumps intact for librarians.
+ * The FM Lab voice engine does not interpret the performance assignments. */
+static uint8_t *performance_data(const uint8_t *id, uint32_t *length, uint8_t *bit)
+{
+    if (!memcmp(id, "LM  8973PE", 10u)) {
+        *length = DX7II_PCED_BYTES;
+        *bit = 1;
+        return companion_store.performance_edit;
+    }
+    if (!memcmp(id, "LM  8973PM", 10u)) {
+        *length = DX7II_PMEM_BYTES;
+        *bit = 2;
+        return companion_store.performance_memory;
+    }
+    if (!memcmp(id, "LM  8973S", 9u)) {
+        *length = DX7II_SYSTEM_BYTES;
+        *bit = 4;
+        return companion_store.system;
+    }
+    return 0;
+}
+
+static void send_named_data(uint8_t device, const uint8_t *id, const uint8_t *data, uint32_t length)
+{
+    uint32_t size = 10u + length;
+    bankmsg[2] = device;
+    bankmsg[3] = 0x7eu;
+    bankmsg[4] = size >> 7;
+    bankmsg[5] = size & 127u;
+    memcpy(bankmsg + 6, id, 10u);
+    memcpy(bankmsg + 16, data, length);
+    bankmsg[6u + size] = dx_syx_sum(bankmsg + 6, size);
+    bankmsg[7u + size] = 0xf7u;
+    say(sysex_send(bankmsg, size + 8u) ? "SEND FAILED" : "BULK DATA SENT");
+}
+
+static void publish_part_b_midi(void)
+{
+    uint8_t index = part_b_index ^ 1u;
+    part_b_published[index] = part_b_input;
+    RING_PUBLISH();
+    part_b_index = index;
+}
+
+static void receive_part_b_midi(uint32_t kind, uint32_t d1, uint32_t d2)
+{
+    uint32_t source;
+    if (kind == 0xe0u) {
+        int32_t bend = (int32_t)(d1 + d2 * 128u) - 8192;
+        part_b_input.bend = bend < 0 ? bend * 8 : bend * 65536 / 8191;
+    } else if (kind == 0xb0u && d1 == 121u) {
+        memset(&part_b_input, 0, sizeof part_b_input);
+        ev_push_parts(EV_SUSTAIN, 0, 0, 2);
+        ev_push_parts(EV_SOSTENUTO, 0, 0, 2);
+    } else if ((kind == 0xb0u && d1 < 120u) || kind == 0xd0u) {
+        source = kind == 0xd0u ? MI_PRESSURE : d1;
+        part_b_input.value[source] = (uint8_t)(kind == 0xd0u ? d1 : d2);
+        part_b_input.active[source >> 5] |= 1u << (source & 31u);
+    } else
+        return;
+    publish_part_b_midi();
+}
+
+static void release_system_midi_state(void)
+{
+    mi_reset_input();
+    mi_publish();
+    memset(&part_b_input, 0, sizeof part_b_input);
+    publish_part_b_midi();
+    ev_push(EV_SUSTAIN, 0, 0);
+    ev_push(EV_SOSTENUTO, 0, 0);
+    ev_push(EV_RELEASE_ALL, 0, 0);
+}
+
 static int app_sysex(const uint8_t *p, uint32_t n)
 {
     uint8_t u[DX_VSZ];
-    uint32_t sub, b = sx_bank;
+    uint32_t sub, b = sx_bank, size;
+    uint8_t kind, device, companion_bit, *data;
+    uint32_t companion_length;
     if (n < 3u || p[0] != 0x43u)
         return 0;                               /* not Yamaha's: let the updater look at it */
     sub = p[1] >> 4;
+    device = p[1] & 15u;
+    if (companion_store.performance_present & 4u) {
+        const uint8_t *system = companion_store.system;
+        if (!system[SYCED_EXCLUSIVE] || device != (system[SYCED_DEVICE] & 15u))
+            return 0;
+        b = (b & ~1u) | (system[sub == 2u ? SYCED_TX_HALF : SYCED_RX_HALF] & 1u);
+    }
+    if (sub == 1u && n == 5u && p[2] == 0x19u && p[3] == 0x4du && p[4] <= 1u) {
+        marked_bank = (uint8_t)((sx_bank & ~1u) | p[4]);
+        marked_device = device;
+        bank_marker_at = fm1_ms;
+        bank_marker_pending = 1;
+        return 1;
+    }
+    if (bank_marker_pending && fm1_ms - bank_marker_at > 2000u)
+        bank_marker_pending = 0;
+    if (bank_marker_pending && marked_device == device)
+        b = marked_bank;
+    if (sub == 2u && n == 13u && p[2] == 0x7eu) {
+        if (!memcmp(p + 3, "LM  MCRYC", 9u) || !memcmp(p + 3, "LM  FKSYC", 9u)) {
+            ram4_bulk_send(device, p + 3, p[7] == 'F' ? 1u + (b & 1u) : 0u);
+            return 1;
+        }
+        if (b >= CARTRIDGE_PAIR && !memcmp(p + 3, "LM  8973PM", 10u)) {
+            if (ram4_read(3u, ram4_wire, DX7II_PMEM_BYTES))
+                say("CARTRIDGE EMPTY");
+            else
+                send_named_data(device, p + 3, ram4_wire, DX7II_PMEM_BYTES);
+            return 1;
+        }
+        data = performance_data(p + 3, &companion_length, &companion_bit);
+        if (data) {
+            if (companion_store.performance_present & companion_bit) {
+                const uint8_t *id = companion_bit == 4u ? companion_store.system_id : p + 3;
+                send_named_data(device, id, data, companion_length);
+            }
+            return 1;
+        }
+        if (tuning_format(p + 3)) {
+            if (p[11] == 'M') {
+                uint32_t slot = p[12];
+                if (slot < 2u && (companion_store.tuning_memory_mask & (1u << slot)))
+                    send_named_data(device, p + 3, companion_store.tuning_memory[slot], DX7II_TUNING_BYTES);
+                return 1;
+            }
+            if (tuning_active && (!memcmp(p + 3, tuning_id, 10u) || p[11] == 'E'))
+                send_named_data(device, p + 3, tuning_data[tuning_index], DX7II_TUNING_BYTES);
+            return 1;
+        }
+        if (fks_format(p + 3)) {
+            if (fks_active && (!memcmp(p + 3, fks_id, 10u) || p[11] == 'E'))
+                send_named_data(device, p + 3, fks_data[fks_index], DX7II_FKS_BYTES);
+            return 1;
+        }
+        if (memcmp(p + 3, "LM  8973AE", 10u) && memcmp(p + 3, "LM  8973AM", 10u))
+            return 0;
+        send_supplement(b, 0x7eu, (const char *)p + 3, device);
+        return 1;
+    }
     if (sub == 2u && n == 3u) {                 /* a request for a dump */
-        if (p[2] == 0x09u) {
+        if (p[2] == 0x05u) {
+            send_supplement(b, 0x05u, 0, device);
+        } else if (p[2] == 0x06u) {
+            send_supplement(b, 0x06u, 0, device);
+        } else if (p[2] == 0x09u) {
+            if (bank_marker_pending && marked_device == device)
+                bank_marker_pending = 0;
+            bankmsg[2] = device;
+            bankmsg[3] = 0x09u; bankmsg[4] = 0x20u; bankmsg[5] = 0;
             memcpy(bankmsg + 6, bankv + b * BANK_V * 128u, BANK_V * 128u);
             bankmsg[6u + BANK_V * 128u] = dx_syx_sum(bankmsg + 6, BANK_V * 128u);
             say_bank(b, sysex_send(bankmsg, sizeof bankmsg) ? "SEND FAILED" : "SENT");
         } else if (p[2] == 0x00u) {
             uint8_t m[163];
-            m[0] = 0xF0; m[1] = 0x43; m[2] = 0x00; m[3] = 0x00; m[4] = 0x01; m[5] = 0x1B;
+            m[0] = 0xF0; m[1] = 0x43; m[2] = device; m[3] = 0x00; m[4] = 0x01; m[5] = 0x1B;
             memcpy(m + 6, edit, 155);           /* the editor, not the stored voice: what you hear */
             m[161] = dx_syx_sum(m + 6, 155);
             m[162] = 0xF7;
@@ -4439,14 +5684,291 @@ static int app_sysex(const uint8_t *p, uint32_t n)
             return 0;
         return 1;
     }
+    if (sub == 1u && n == 5u && p[2] == 0x19u && p[3] < DX7II_PCED_BYTES) {
+        if (!(companion_store.performance_present & 1u)) {
+            memset(companion_store.performance_edit, 0, DX7II_PCED_BYTES);
+            companion_store.performance_edit[5] = 1u;
+            companion_store.performance_edit[13] = 24u;
+            companion_store.performance_edit[16] = 99u;
+            companion_store.performance_present |= 1u;
+        }
+        companion_store.performance_edit[p[3]] = p[4];
+        if (p[3] >= 17u && p[3] <= 19u)
+            publish_yamaha_controls();
+        if (p[3] == 5u && (performance_playback & PERFORMANCE_DUAL))
+            apply_performance_voice();
+        else if (p[3] >= 3u && p[3] <= 5u)
+            apply_performance_tuning();
+        else if (performance_mode && (p[3] <= 2u || p[3] == 6u || p[3] == 13u || (p[3] >= 15u && p[3] <= 16u) ||
+                       (p[3] >= 20u && p[3] <= 30u)))
+            apply_performance_voice();
+        else if (performance_mode && !(p[4] & 1u)) {
+            if (p[3] == 9u) ev_push(EV_SUSTAIN, 0, 0);
+            if (p[3] == 11u) ev_push(EV_SOSTENUTO, 0, 0);
+        }
+        companion_dirty = 1;
+        return 1;
+    }
+    if (sub == 1u && n == 5u && p[2] == 0x19u && p[3] >= 64u && p[3] <= 83u) {
+        if (p[3] == 83u) {
+            dx7ii_memory_protect = (p[4] & 1u) != 0;
+            dx7ii_cartridge_protect = (p[4] & 2u) != 0;
+            return 1;
+        }
+        if (!(companion_store.performance_present & 4u)) {
+            memset(companion_store.system, 0, DX7II_SYSTEM_BYTES);
+            memcpy(companion_store.system_id, "LM  8973S ", sizeof companion_store.system_id);
+            companion_store.system[SYCED_MIDI_TX] = midi_tx_channel();
+            companion_store.system[SYCED_MIDI_TX_ENABLED] = 1u;
+            companion_store.system[SYCED_MIDI_RX_A] = ui[UI_MCH] ? ui[UI_MCH] - 1u : 0u;
+            companion_store.system[SYCED_OMNI] = !ui[UI_MCH];
+            companion_store.system[SYCED_PC_TX_MODE] = 1u;
+            companion_store.system[SYCED_MIDI_CONTROL_A] = 11u;
+            companion_store.system[SYCED_CS1_CC] = 13u;
+            companion_store.system[SYCED_CS2_CC] = 14u;
+            {
+                uint32_t i;
+                for (i = 0; i < 64u; i++)
+                    companion_store.system[SYCED_PROGRAM_MAP + i] = (uint8_t)i;
+            }
+            companion_store.system[SYCED_LOCAL] = 1u;
+            companion_store.system[SYCED_DEVICE] = device;
+            companion_store.system[SYCED_EXCLUSIVE] = 1u;
+            companion_store.system[SYCED_MASTER_TUNE] = 64u;
+            companion_store.performance_present |= 4u;
+        }
+        companion_store.system[p[3] - 64u] = p[4];
+        publish_yamaha_controls();
+        if (p[3] == 66u || p[3] == 68u || p[3] == 73u)
+            release_system_midi_state();
+        companion_dirty = 1;
+        return 1;
+    }
+    if (sub == 1u && n == 5u && p[2] == 4u && p[3] == 64u) {
+        if (companion_store.performance_present & 4u) {
+            companion_store.system[SYCED_MASTER_TUNE] = p[4];
+            companion_dirty = 1;
+        }
+        set_master_tune(p[4]);
+        return 1;
+    }
+    if (sub == 1u && p[2] == 0x18u && n == 7u && p[3] == 126u) {
+        uint8_t index = tuning_index ^ 1u;
+        uint32_t key = p[4], i;
+        if (key > 127u)
+            return 1;
+        if (tuning_active)
+            memcpy(tuning_data[index], tuning_data[tuning_index], DX7II_TUNING_BYTES);
+        else {
+            for (i = 0; i < 128u; i++) {
+                uint32_t units = (i * 1024u + 6u) / 12u;
+                tuning_data[index][2u * i] = units >> 7;
+                tuning_data[index][2u * i + 1u] = units & 127u;
+            }
+        }
+        tuning_data[index][2u * key] = p[5];
+        tuning_data[index][2u * key + 1u] = p[6];
+        memcpy(tuning_id, "LM  MCRYE ", sizeof tuning_id);
+        RING_PUBLISH();
+        tuning_index = index;
+        tuning_active = companion_dirty = 1;
+        return 1;
+    }
+    if (sub == 1u && p[2] == 0x18u && n == 8u && p[3] == 127u) {
+        uint8_t index = fks_index ^ 1u;
+        uint32_t op = p[4], group = p[5], value = ((uint32_t)p[6] << 7) | p[7], at;
+        if (op > 5u || group > 40u || value > 255u)
+            return 1;
+        if (fks_active)
+            memcpy(fks_data[index], fks_data[fks_index], DX7II_FKS_BYTES);
+        else {
+            uint32_t i;
+            for (i = 0; i < DX7II_FKS_BYTES; i += 2u) {
+                uint32_t level = (i / 2u) % 41u ? 255u : 0u;
+                fks_data[index][i] = 0x30u + (level >> 4);
+                fks_data[index][i + 1u] = 0x30u + (level & 15u);
+            }
+        }
+        at = 2u * (op * 41u + group);
+        fks_data[index][at] = 0x30u + (value >> 4);
+        fks_data[index][at + 1u] = 0x30u + (value & 15u);
+        memcpy(fks_id, "LM  FKSYE ", sizeof fks_id);
+        RING_PUBLISH();
+        fks_index = index;
+        fks_active = companion_dirty = 1;
+        return 1;
+    }
+    if (sub == 1u && n == 5u && p[2] == 0x18u && p[3] < DX7II_ACED) {
+        uint32_t param = p[3], slot = dx7ii_fields[param].byte;
+        uint32_t shift = dx7ii_fields[param].shift, mask = dx7ii_fields[param].mask;
+        if (p[4] > mask)
+            return 1;
+        if (!edit_has_amem)
+            memcpy(edit_amem, dx7ii_default_amem, DX7II_AMEM);
+        edit_amem[slot] = (uint8_t)((edit_amem[slot] & ~(mask << shift)) | (p[4] << shift));
+        edit_has_amem = modified = 1;
+        pending_kind = 0;
+        patch_publish();
+        return 1;
+    }
+    if (sub == 1u && n == 5u && p[2] <= 1u) {
+        uint32_t param = (uint32_t)p[2] * 128u + p[3];
+        if (param == 155u) {                    /* OP6..OP1 enable mask, outside the dump */
+            opmute = (uint8_t)(~p[4] & 63u);
+        } else if (param < 155u) {
+            edit[param] = p[4];
+            dx_sanitize(edit);
+            modified = 1;
+        } else
+            return 0;
+        patch_publish();
+        return 1;
+    }
     if (sub != 0u || n < 5u)
         return 0;
+    kind = pending_device == device && fm1_ms - pending_at <= 2000u ? pending_kind : 0u;
+    pending_kind = 0;
+    size = ((uint32_t)p[3] << 7) | p[4];
+    if (p[2] == 0x7eu && n > 272u && !memcmp(p + 5, "LM  MCRYC", 9u))
+        return ram4_bulk_receive(p, n, 0);
+    if (p[2] == 0x7eu && n > 508u && !memcmp(p + 5, "LM  FKSYC", 9u))
+        return ram4_bulk_receive(p, n, 1u + (b & 1u));
+    data = p[2] == 0x7eu && n >= 16u ?
+        performance_data(p + 5, &companion_length, &companion_bit) : 0;
+    if (data) {
+        if (size != 10u + companion_length || n != size + 6u ||
+            dx_syx_sum(p + 5, size) != p[n - 1u]) {
+            say("SETUP BAD DUMP");
+            return 1;
+        }
+        if (companion_bit == 2u && b >= CARTRIDGE_PAIR) {
+            int rc;
+            if (dx7ii_cartridge_protect) {
+                say("MEMORY PROTECTED");
+                return 1;
+            }
+            rc = ram4_write(3u, p + 15, companion_length);
+            say(rc == -2 ? "CARTRIDGE AREA IN USE" : rc ? "CARTRIDGE WRITE FAILED" : "CARTRIDGE STORED");
+            return 1;
+        }
+        memcpy(data, p + 15, companion_length);
+        if (companion_bit == 4u) {
+            memcpy(companion_store.system_id, p + 5, sizeof companion_store.system_id);
+            set_master_tune(data[SYCED_MASTER_TUNE]);
+            release_system_midi_state();
+        }
+        companion_store.performance_present |= companion_bit;
+        if (companion_bit == 4u)
+            publish_yamaha_controls();
+        if (companion_bit == 1u) {
+            performance_pair = internal_bank_pair;
+            performance_mode = 1;
+            apply_performance_voice();
+        }
+        companion_dirty = 1;
+        say("SETUP RECEIVED");
+        return 1;
+    }
+    if (p[2] == 0x7eu && n >= 16u && tuning_format(p + 5)) {
+        uint8_t index = tuning_index ^ 1u;
+        if (size != 10u + DX7II_TUNING_BYTES || n != size + 6u ||
+            dx_syx_sum(p + 5, size) != p[n - 1u]) {
+            say("TUNING BAD DUMP");
+            return 1;
+        }
+        if (p[13] == 'M') {
+            uint32_t slot = p[14];
+            if (slot >= 2u) {
+                say("TUNING BAD SLOT");
+                return 1;
+            }
+            if (dx7ii_memory_protect) {
+                say("MEMORY PROTECTED");
+                return 1;
+            }
+            memcpy(companion_store.tuning_memory[slot], p + 15, DX7II_TUNING_BYTES);
+            companion_store.tuning_memory_mask |= (uint8_t)(1u << slot);
+            if ((companion_store.performance_present & 1u) &&
+                companion_store.performance_edit[3] == 11u + slot &&
+                (companion_store.performance_edit[5] &
+                 (companion_store.performance_edit[0] == 1u ? 3u : 1u)))
+                apply_performance_tuning();
+            companion_dirty = 1;
+            say("TUNING STORED");
+            return 1;
+        }
+        memcpy(tuning_data[index], p + 15, DX7II_TUNING_BYTES);
+        memcpy(tuning_id, p + 5, 10u);
+        RING_PUBLISH();
+        tuning_index = index;
+        tuning_active = 1;
+        companion_dirty = 1;
+        say("TUNING RECEIVED");
+        return 1;
+    }
+    if (p[2] == 0x7eu && n >= 16u && fks_format(p + 5)) {
+        uint32_t i;
+        if (size != 10u + DX7II_FKS_BYTES || n != size + 6u ||
+            dx_syx_sum(p + 5, size) != p[n - 1u]) {
+            say("SCALING BAD DUMP");
+            return 1;
+        }
+        for (i = 0; i < DX7II_FKS_BYTES; i++)
+            if (p[15u + i] < 0x30u || p[15u + i] > 0x3fu) {
+                say("SCALING BAD DATA");
+                return 1;
+            }
+        memcpy(fks_id, p + 5, sizeof fks_id);
+        memcpy(fks_data[fks_index ^ 1u], p + 15, DX7II_FKS_BYTES);
+        RING_PUBLISH();
+        fks_index ^= 1u;
+        fks_active = 1;
+        companion_dirty = 1;
+        say("SCALING RECEIVED");
+        return 1;
+    }
+    if ((p[2] == 0x05u && size == DX7II_ACED) ||
+        (p[2] == 0x06u && size == AMEM_BYTES) ||
+        (p[2] == 0x7eu && n >= 16u &&
+         ((size == 10u + DX7II_ACED && !memcmp(p + 5, "LM  8973AE", 10u)) ||
+          (size == 10u + AMEM_BYTES && !memcmp(p + 5, "LM  8973AM", 10u))))) {
+        const uint8_t *body = p + (p[2] == 0x7eu ? 15u : 5u);
+        if (n != size + 6u || dx_syx_sum(p + 5, size) != p[n - 1u]) {
+            say("SUPPLEMENT BAD DUMP");
+            return 1;
+        }
+        if (p[2] == 0x05u || size == 10u + DX7II_ACED) {
+            if (!dx7ii_aced_valid(body)) {
+                say("ACED BAD DATA");
+                return 1;
+            }
+            dx7ii_pack(body, pending_amem);
+            pending_kind = 1;
+            /* Editors such as Texed also send ACED alone for live edits. */
+            memcpy(edit_amem, pending_amem, DX7II_AMEM);
+            edit_has_amem = modified = 1;
+            patch_publish();
+        } else {
+            memcpy(pending_amem, body, AMEM_BYTES);
+            pending_kind = 2;
+        }
+        pending_device = device;
+        pending_at = fm1_ms;
+        return 1;
+    }
     if (p[2] == 0x09u && p[3] == 0x20u && p[4] == 0x00u && n == 5u + BANK_V * 128u + 1u) {
-        if (dx_syx_sum(p + 5, BANK_V * 128u) != p[n - 1u])
+        if (bank_marker_pending && marked_device == device)
+            bank_marker_pending = 0;
+        if (b >= CARTRIDGE_PAIR ? dx7ii_cartridge_protect : dx7ii_memory_protect)
+            say("MEMORY PROTECTED");
+        else if (dx_syx_sum(p + 5, BANK_V * 128u) != p[n - 1u])
             say("BANK BAD CHECKSUM");
         else {
             memcpy(bankv + b * BANK_V * 128u, p + 5, BANK_V * 128u);
-            say_bank(b, bank_put(b) ? "WRITE FAILED" : "RECEIVED");
+            bank_extra[b].present = kind == 2u ? UINT32_MAX : 0u;
+            if (kind == 2u)
+                memcpy(bank_extra[b].amem, pending_amem, AMEM_BYTES);
+            say_bank(b, bank_put(b, 0) ? "WRITE FAILED" : "RECEIVED");
         }
         return 1;
     }
@@ -4458,6 +5980,9 @@ static int app_sysex(const uint8_t *p, uint32_t n)
             memcpy(u, p + 5, 155);
             dx_sanitize(u);
             memcpy(edit, u, DX_VSZ);
+            edit_has_amem = kind == 1u;
+            if (edit_has_amem)
+                memcpy(edit_amem, pending_amem, DX7II_AMEM);
             opmute = 0;
             modified = 1;                       /* it is not any stored voice: it is an edit */
             patch_publish();
@@ -4777,7 +6302,7 @@ static void st_len(int32_t d)                   /* LENGTH, of every note on the 
 /* Only ever append to this: settings_load takes a short store and leaves the rest at default,
  * so a new field costs nothing, but moving one would hand the old bytes to the wrong name. */
 typedef struct { int8_t oct; uint8_t voice; uint8_t slot; uint8_t mono; uint8_t span; uint8_t rsv;
-                 uint8_t genv[G_N]; uint8_t flt[3]; uint8_t fx[4 * FX_N]; uint8_t goff;
+                 uint8_t genv[G_N]; uint8_t reserved_filter[3]; uint8_t fx[4 * FX_N]; uint8_t goff;
                  uint8_t pmark; uint8_t play[PL_N]; uint8_t sq_n; sqn_t sq[SQ_MAX];
                  uint8_t play2[PL2_N]; uint8_t poff; uint8_t mch; uint8_t pch; uint8_t os; uint8_t bits;
                  uint8_t omono;
@@ -4799,8 +6324,7 @@ static void set_take(settings_t *set)
     set->midi = mi_config;
     for (k = 0; k < G_N; k++)
         set->genv[k] = ui[UI_GATK + k];
-    for (k = 0; k < 3u; k++)
-        set->flt[k] = ui[UI_FCUT + k];
+    memset(set->reserved_filter, 0, sizeof set->reserved_filter);
     for (k = 0; k < 4u * FX_N; k++)
         set->fx[k] = ui[UI_FX + k];
     set->goff = ui[UI_GOFF];
@@ -4828,17 +6352,63 @@ static void set_take(settings_t *set)
 
 static int fm_midi_dispatch(uint32_t st, uint32_t d1, uint32_t d2)
 {
-    uint32_t kind = st & 0xF0u;
+    uint32_t kind = st & 0xf0u, dual = performance_playback & PERFORMANCE_DUAL;
+    uint32_t parts = dual ? 3u : 1u;
     int action;
-    if (st >= 0xF0u || (ui[UI_MCH] && (st & 15u)+1u != ui[UI_MCH])) return MI_CONTROL;
-    if (d1 > 127u || (kind != 0xC0u && kind != 0xD0u && d2 > 127u)) {
+    if (st >= 0xf0u)
+        return MI_CONTROL;
+    if (yamaha_system_loaded()) {
+        const uint8_t *system = companion_store.system;
+        uint32_t rx_a = system[SYCED_MIDI_RX_A], rx_b = system[SYCED_MIDI_RX_B];
+        uint32_t channel = st & 15u, omni = system[SYCED_OMNI];
+        parts = rx_a < 16u && (omni || channel == rx_a) ? 1u : 0u;
+        if (dual && rx_b < 16u && (omni || channel == rx_b))
+            parts |= 2u;
+        if (kind == 0x80u || kind == 0x90u) {
+            uint32_t parity = system[SYCED_KEY_PARITY];
+            if ((parity == 1u && !(d1 & 1u)) || (parity == 2u && (d1 & 1u)))
+                return MI_CONTROL;
+        }
+    } else if (ui[UI_MCH] && (st & 15u) + 1u != ui[UI_MCH])
+        return MI_CONTROL;
+    if (!parts)
+        return MI_CONTROL;
+    if (d1 > 127u || (kind != 0xc0u && kind != 0xd0u && d2 > 127u)) {
         say("INVALID MIDI"); mi_invalid(); return MI_CONTROL;
     }
-    if (kind == 0x90u && d2) { sp_note = (uint8_t)d1; ev_push(EV_ON,d1,d2); return MI_CONTROL; }
-    if (kind == 0x80u || kind == 0x90u) { ev_push(EV_OFF,d1,0); return MI_CONTROL; }
+    if (kind == 0x90u && d2) {
+        sp_note = (uint8_t)d1;
+        ev_push_parts(EV_ON, d1, d2, parts);
+        return MI_CONTROL;
+    }
+    if (kind == 0x80u || kind == 0x90u) {
+        ev_push_parts(EV_OFF, d1, 0, parts);
+        return MI_CONTROL;
+    }
+    if (kind == 0xb0u && performance_mode) {
+        const uint8_t *performance = companion_store.performance_edit;
+        if (d1 == 64u || d1 == 66u) {
+            uint32_t allowed = performance[d1 == 64u ? 9u : 11u] & parts;
+            ev_push_parts(d1 == 64u ? EV_SUSTAIN : EV_SOSTENUTO, d2 >= 64u, allowed);
+            return MI_CONTROL;
+        }
+        if (d1 == 65u)
+            parts &= performance[11];
+    }
+    if (dual && kind == 0xb0u && (d1 == 120u || d1 == 123u)) {
+        ev_push_parts(d1 == 120u ? EV_SILENCE : EV_RELEASE_ALL, 0, 0, parts);
+        return MI_CONTROL;
+    }
+    if (parts & 2u)
+        receive_part_b_midi(kind, d1, d2);
+    if (!(parts & 1u))
+        return MI_CONTROL;
     action = mi_receive(kind,d1,d2);
     if (action == MI_PEDAL) ev_push(EV_SUSTAIN,d2 >= 64u,0);
-    else if (action == MI_RESET) ev_push(EV_SUSTAIN,0,0);
+    else if (action == MI_RESET) {
+        ev_push_parts(EV_SUSTAIN, 0, 0, 1u);
+        ev_push_parts(EV_SOSTENUTO, 0, 0, 1u);
+    }
     else if (action == MI_SOUND_OFF || action == MI_NOTES_OFF) {
         if (rec) rec_stop();
         seq_run = arp_on = 0; chord_n = 0; arpkeys = rkeys = 0;
@@ -4854,7 +6424,10 @@ static int fm_settings_write(const settings_t *set)
     uint32_t n = mi_default_config(&set->midi) ? FM_LEGACY_SETTINGS_BYTES : sizeof *set;
     int rc;
     memcpy(&verify,set,sizeof verify);
-    rc = settings_save(set,n);
+    save_companion_state();
+    rc = settings_save_extra(set, n, &companion_store,
+        tuning_active || fks_active || companion_store.performance_present ||
+        companion_store.tuning_memory_mask ? sizeof companion_store : 0u);
     if (!rc) rc = settings_load(&verify,sizeof verify);
     if (!rc && (settings_loaded_length != n || memcmp(set,&verify,sizeof verify))) rc = -1;
     return rc;
@@ -4877,7 +6450,7 @@ static void app_main(void)
     uint64_t vkey_drawn = ~0ull;
     uint16_t voice;                             /* where in the voice list: factory, then U1-01 .. U8-32 */
     int32_t oct_drawn = 99;
-    uint8_t held[27] = {0};
+    uint8_t held[27] = {0}, sent_channel[27] = {0}; /* channel plus one for a sent note */
     uint16_t shown[4] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
     uint8_t page_drawn = 255, bank_drawn = 255, bank_drawn2 = 255, op_drawn = 255, mono_drawn = 255;
     uint8_t gsel_drawn = 255;
@@ -4897,8 +6470,18 @@ static void app_main(void)
 
     bank_init();                                /* before the first load_voice: a slot may be the voice */
     mi_init(); set.midi = mi_config;
-    settings_load(&set, sizeof set);
-    if (fm_settings_midi_valid(&set)) { mi_config = set.midi; mi_publish(); }
+    if (!settings_load(&set, sizeof set))
+        load_companion_state();
+    if (fm_settings_midi_valid(&set)) {
+        uint32_t slot;
+        mi_config = set.midi;
+        for (slot = 0; slot < MI_SLOTS; slot++) {
+            mi_route_t *route = &mi_config.route[slot];
+            if (route->target == MI_LEGACY_CUTOFF || route->target == MI_LEGACY_RESONANCE)
+                *route = (mi_route_t){MI_OFF, MI_NONE, 100, 0};
+        }
+        mi_publish();
+    }
     else { midi_rejected = 1; set.midi = mi_config; }
     voice = (uint16_t)(set.voice + 256u * set.voice_hi);
     if (set.oct < -2 || set.oct > 2) set.oct = 0;
@@ -4908,9 +6491,6 @@ static void app_main(void)
     ui[UI_SPAN] = spspan;
     for (k = 0; k < G_N; k++)
         ui[UI_GATK + k] = set.genv[k] > 99u ? 99u : set.genv[k];
-    ui[UI_FCUT] = set.flt[0] > 99u ? 99u : set.flt[0];
-    ui[UI_FRES] = set.flt[1] > 99u ? 99u : set.flt[1];
-    ui[UI_FTYPE] = set.flt[2] > 3u ? 0u : set.flt[2];
     for (k = 0; k < 4u * FX_N; k++)
         ui[UI_FX + k] = set.fx[k] > 99u ? 99u : set.fx[k];
     ui[UI_GOFF] = set.goff ? 1u : 0u;
@@ -4944,14 +6524,23 @@ static void app_main(void)
     }
     latch_was = ui[UI_LATCH];
     glo_sync();
-    flt_sync();
     fx_sync();
     sp_init();
     set.mono = set.mono ? 1u : 0u;
     ev_push(EV_MONO, set.mono, 0);              /* the ISR owns the mode: tell it what was stored */
     save_slot = set.slot;
     load_voice(voice);
+    if (!fks_active && companion_store.fks_present == 1u) {
+        uint8_t index = fks_index ^ 1u;
+        memcpy(fks_data[index], companion_store.fks, DX7II_FKS_BYTES);
+        memcpy(fks_id, companion_store.fks_name, sizeof fks_id);
+        RING_PUBLISH();
+        fks_index = index;
+        fks_active = 1;
+    }
     ab_copy(voice);                         /* both sides start as the same sound */
+    patch_perf[pcur ^ 1u] = patch_perf[pcur];
+    memcpy(audio_amem[pcur ^ 1u], audio_amem[pcur], DX7II_AMEM);
     memcpy(pbuf[pcur ^ 1u], edit, DX_VSZ);         /* both halves valid before the ISR ever reads one */
 
     lcd_fill(0, 0, 240, 240, C_BLACK);
@@ -4963,7 +6552,20 @@ static void app_main(void)
         int32_t enc;
         uint8_t st, d1, d2;
         sx_bank = (uint8_t)(voice >= DX_NVOICES ? (voice - DX_NVOICES) / BANK_V : set.slot / BANK_V);
+        if (!performance_mode && sx_bank < CARTRIDGE_PAIR)
+            internal_bank_pair = sx_bank & (uint8_t)~1u;
         platform_poll();                    /* (a bank arriving in there goes into sx_bank) */
+        if (performance_voice_pending) {
+            voice = performance_voice_pending - 1u;
+            performance_voice_pending = 0;
+            load_voice(voice);
+            repaint = 1;
+        }
+        if (companion_dirty) {
+            companion_dirty = 0;
+            dirty = 1;
+            t_change = fm1_ms;
+        }
 #ifdef FM_CPU1
         if (fm1_cpu1_gave_up && cpu1_failure_seen != fm1_cpu1_gave_up) {
             cpu1_failure_seen = fm1_cpu1_gave_up;
@@ -4971,7 +6573,6 @@ static void app_main(void)
         }
 #endif
         glo_sync();                         /* whatever moved the four bytes, the ISR has them */
-        flt_sync();                         /* ..and the filter's three, if they moved */
         fx_sync();                          /* ..and the effects' sixteen */
         pl_sync();                          /* ..and what the clock plays */
         os_want = ui[UI_SRATE] == SR_OS;    /* ..and the rate it renders at */
@@ -5023,6 +6624,14 @@ static void app_main(void)
                 } else {
                     held[k] = (uint8_t)(base + k);
                     sp_note = held[k];          /* the analyser marks the harmonics of the last note */
+                    if (!midi_local_enabled()) {
+                        if (midi_tx_enabled()) {
+                            uint8_t channel = midi_tx_channel();
+                            midi_send(0x90u | channel, held[k], 100);
+                            sent_channel[k] = channel + 1u;
+                        }
+                        continue;
+                    }
                     if (rec)
                         rec_down(k, held[k]);   /* into the phrase, and heard as it goes in */
                     if (arp_on) {               /* the arpeggiator's, not a note of its own */
@@ -5033,7 +6642,11 @@ static void app_main(void)
                     } else {
                         sounding |= 1u << k;
                         ev_push(EV_ON, held[k], 100);
-                        midi_send(0x90u | MIDI_TX, held[k], 100);
+                        if (midi_tx_enabled()) {
+                            uint8_t channel = midi_tx_channel();
+                            midi_send(0x90u | channel, held[k], 100);
+                            sent_channel[k] = channel + 1u;
+                        }
                     }
                 }
             }
@@ -5055,7 +6668,10 @@ static void app_main(void)
             if ((up >> k & 1u) && (sounding >> k & 1u)) {
                 sounding &= ~(1u << k);
                 ev_push(EV_OFF, held[k], 0);
-                midi_send(0x80u | MIDI_TX, held[k], 0);
+            }
+            if ((up >> k & 1u) && sent_channel[k]) {
+                midi_send(0x80u | (sent_channel[k] - 1u), held[k], 0);
+                sent_channel[k] = 0;
             }
         }
 
@@ -5287,9 +6903,17 @@ static void app_main(void)
                 save_slot = set.slot;
                 name_begin();
             } else {
+                int result, protected = save_slot / BANK_V >= CARTRIDGE_PAIR ?
+                    dx7ii_cartridge_protect : dx7ii_memory_protect;
                 saving = 0;
-                memcpy(edit + 145, save_name, 10);     /* the name goes in with the sound */
-                if (bank_store(save_slot, edit) == 0) {
+                if (!protected)
+                    memcpy(edit + 145, save_name, 10); /* the name goes in with the sound */
+                result = protected ? -3 : bank_store(save_slot, edit);
+                if (result == -3)
+                    say("MEMORY PROTECTED");
+                else if (result == -2)
+                    say("SCALING BANK FULL");
+                else if (result == 0) {
                     voice = (uint16_t)(DX_NVOICES + save_slot);
                     set.slot = save_slot;
                     modified = 0;                          /* the slot now holds exactly this */
@@ -5314,6 +6938,8 @@ static void app_main(void)
             } else {
                 int32_t vi = sel_fine() ? (int32_t)bank_jump(voice, enc, 1) : (int32_t)voice + enc;
                 while (vi < 0) vi += NVOICE;
+                if (performance_mode)
+                    leave_performance_mode();
                 voice = (uint16_t)(vi % NVOICE);
                 load_voice(voice);
                 if (ui[UI_PCH])                 /* so whatever is listening can follow */
@@ -5353,8 +6979,7 @@ static void app_main(void)
                 if (mi_knob(e,fm1_enc_take(ENC_KNOB1+e))) { set_take(&set); dirty = 1; t_change = fm1_ms; }
         if (page == PAGE_FX)
             fxsel = bank;                       /* the page and the tap agree on which effect */
-        if (page == PAGE_HOME && (focus != FOC_OFF || home_flt())) {   /* focused: four things about
-                                                                        * one operator, or the filter */
+        if (page == PAGE_HOME && (focus != FOC_OFF || home_spectrum())) {   /* focused controls or spectrum span */
             for (e = 0; e < 4u; e++) {
                 const param_t *p = focus_at(e);
                 if ((enc = knob_take(e, p_step(p))) == 0 || !p)
@@ -5486,6 +7111,19 @@ static void app_main(void)
             if (action == MI_LEARNED) { set_take(&set); dirty = 1; t_change = fm1_ms; }
             if (action != MI_IGNORED) continue;
             if ((st & 0xF0u) == 0xB0u && d1 == 0u) pc_bank = d2;   /* bank select, for the next PC */
+            else if ((st & 0xF0u) == 0xC0u && ui[UI_PCH] && !saving && performance_mode) {
+                if (!recall_performance(d1 & 63u))
+                    say("PERFORMANCE UNAVAILABLE");
+                else
+                    say("PERFORMANCE RECALLED");
+            }
+            else if ((st & 0xf0u) == 0xc0u && ui[UI_PCH] && !saving && yamaha_system_loaded()) {
+                voice = (uint16_t)(DX_NVOICES + yamaha_voice_slot(d1, internal_bank_pair));
+                load_voice(voice);
+                dirty = 1;
+                t_change = fm1_ms;
+                repaint = 1;
+            }
             else if ((st & 0xF0u) == 0xC0u && ui[UI_PCH] && !saving &&
                      (pc_bank >= 1u && pc_bank <= NBANK ? d1 < BANK_V : 1)) {   /* 0..127 are all in the list */
                 /* bank 0 (or none): program N is the voice list's N+1; bank 1..8: slot N+1 of U1..U8 */
@@ -5583,7 +7221,7 @@ static void app_main(void)
             repaint = 1;
         }
         if (page == PAGE_HOME) {                /* the banner, or what the knobs have become */
-            uint8_t ft = (uint8_t)(focus == FOC_OFF ? (home_flt() ? 60u : bank == 2u ? 61u : 0u) :
+            uint8_t ft = (uint8_t)(focus == FOC_OFF ? (home_spectrum() ? 60u : bank == 2u ? 61u : 0u) :
                                    focus == FOC_FX ? 64u :
                                    focus == FOC_SEQ ? 65u :
                                    focus == FOC_ARP ? 66u + arp_pg :
@@ -5601,7 +7239,7 @@ static void app_main(void)
             uint8_t leg = (uint8_t)(eg_glo() ? 40u :
                                     eg_pit() ? 42u + (page == PAGE_HOME ? pit_pg : bank) :
                                     lfo_glo() ? 41u :
-                                    home_flt() ? 45u :
+                                    home_spectrum() ? 45u :
                                     focus == FOC_FX && page == PAGE_HOME ? 50u :
                                     focus == FOC_SEQ && page == PAGE_HOME ? 51u :
                                     focus == FOC_ARP && page == PAGE_HOME ? 52u + arp_pg :

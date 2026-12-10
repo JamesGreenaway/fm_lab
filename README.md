@@ -27,7 +27,7 @@ FM Lab is built on [Dinghy](https://github.com/zvenson/dinghy) (zvenson), whose 
 <p align="center"><img src="docs/screen.png" width="240" alt="FM Lab drawing algorithm 16 with a note held: operator 1 at the bottom as the only carrier, fed by operators 2, 3 and 5, with 4 above 3 and 6 above 5 carrying the feedback, and every box part filled to show how loud that operator is at this instant"> <img src="docs/envelope.png" width="240" alt="FM Lab drawing an envelope to scale, with the second segment picked out and its rate and level on the two knobs below"></p>
 
 > **Status: runs on the FM-1.** Measured on the device: 8 voices of six operators cost about 26 % of the audio
-> ISR's budget, and editing while eight notes sound costs nothing on top of that. With the filter and all four
+> ISR's budget, and editing while eight notes sound costs nothing on top of that. In that firmware build, with all four
 > effects on as well it is about 40 %, under 50 % at its worst. See
 > [tests/cpu_baseline.txt](tests/cpu_baseline.txt).
 
@@ -37,7 +37,7 @@ says why each one works the way it does.
 ## The instrument
 
 **Guarded CPU1 rendering (1.4.0):** up to four voices render on the second core while CPU0
-keeps allocation, MIDI, global envelopes, filtering, effects and output. Each core has its own
+keeps allocation, MIDI, global envelopes, effects and output. Each core has its own
 operator scratch buffers; rate and pitch-envelope settings are snapshotted for each job.
 The user reported peak load falling from roughly **90% to 55%** on the tested unit.
 This is a workload-specific observation, not a guarantee for every patch or FM-1.
@@ -63,7 +63,7 @@ SYN/FX/CTL/POST breakdown, voices, LATE, sample rate and build. SEL resets peak/
 the audio owner without muting notes; its parameter knobs are read-only. Host timing is explicitly
 marked NOT DEVICE. This addition is included in **1.3.3**.
 
-**8 voices**, each a full six-operator DX7: 32 algorithms, feedback, per-operator envelopes and keyboard
+**16 voices in the local source**, each a full six-operator DX7: 32 algorithms, feedback, per-operator envelopes and keyboard
 scaling, the pitch envelope, the LFO. Notes come from the keys, from USB-MIDI or from the 3.5 mm MIDI IN jack — on any channel, or the one GLOBAL's `MIDI` bank picks. When all eight
 are busy released notes go first, then pedal-held notes, then physically held notes.
 
@@ -152,8 +152,8 @@ the title says what moved instead — `OP1 LVL 69`, or `OP3 x2.00` — for a sec
 
 | Button | Page | What is on it |
 | --- | --- | --- |
-| **HOME** | | the algorithm diagram, the spectrum or the waveform — press **HOME** again to step through them; the knobs move four operators at a time, except on the spectrum, where they are [the filter](#the-filter) |
-| **EDIT** | OPERATOR | hold for the page: level, ratio, detune and wave, then mode, the coarse and fine bytes and velocity sensitivity, then amp mod and the keyboard scaling — or tap it to put `LEVEL RATIO DETUNE WAVE` under the knobs without leaving HOME |
+| **HOME** | | the algorithm diagram, the spectrum or the waveform — press **HOME** again to step through them; the knobs move four operators at a time, except on the spectrum, where they are `SPAN` |
+| **EDIT** | OPERATOR | hold for the page: level, ratio, detune and mode, then the coarse and fine bytes and velocity sensitivity, then amp mod and the keyboard scaling — or tap it to put `LEVEL RATIO DETUNE MODE` under the knobs without leaving HOME |
 | **ENV** | ENVELOPE | hold for the page: the envelope drawn to scale, attack, decay, sustain and release, then the four raw segments a rate and level at a time — or tap it for `ATK DEC SUS REL` without leaving HOME |
 | **LFO** | LFO | hold for the page: the LFO drawn over speed, delay and wave, then pitch mod, amp mod and pitch mod sensitivity, then key sync — or tap it for this operator's `A M SENS` without leaving HOME |
 | **GLO** | GLOBAL | algorithm, feedback, oscillator key sync, transpose and the pitch envelope; then MIDI: the channel it listens and sends on, and program change; sample rate, bit depth, and stereo or mono out |
@@ -193,7 +193,7 @@ wraps round, exactly as every other page button does. **HOME** is the way back o
 
 **Tap** one and you stay on HOME — on the diagram, on the spectrum, on the sound — but the four knobs become
 that page's first few rows for a single operator. **EDIT** gives you `LEVEL`, `RATIO`, `DETUNE` and
-[`WAVE`](#operator-waves); **ENV** gives you `ATK`, `DEC`, `SUS` and `REL`. **LFO** gives you one knob,
+`MODE`; **ENV** gives you `ATK`, `DEC`, `SUS` and `REL`. **LFO** gives you one knob,
 `A M SENS`, for the reason
 [the LFO](#the-lfo) gives. **FX** gives you the `MIX` of each of [the four effects](#effects), side by side.
 
@@ -320,11 +320,10 @@ which is how Dexed and FM Lab before 1.1 sound. Mellow patches and low notes sou
 Below that, the voices are held at the slower rate, each value kept until the slower clock ticks again,
 with nothing to stop what lies above half the rate first. That fold-back is the point: it is the grainy,
 ringing top of older hardware. `32K` is the first digital keyboards and broadcast, `22K` and `11K` the early
-computers and sound cards, `8K` the telephone. Like `BIT DEPTH`, it is the voices only; the filter and the
-effects after them stay at full rate. The two together make the old machines: `11K` and `8 BIT` is a
+computers and sound cards, `8K` the telephone. Like `BIT DEPTH`, it is the voices only; the effects after them stay at full rate. The two together make the old machines: `11K` and `8 BIT` is a
 '80s home computer.
 
-`88.2K` costs CPU. With all eight voices, the filter and every effect running, the meter reads about 72 %,
+`88.2K` costs CPU. In the measured firmware build, with all eight voices and every effect running, the meter reads about 72 %,
 peaking at 82 %; every other step gives back roughly half the engine's share. If you're running short
 (above 85 % the instrument drops a voice), step down to `44.1K`. It's saved with the instrument, not the
 voice.
@@ -334,7 +333,7 @@ voice.
 The fourth knob, `BIT DEPTH`, cuts the voices to fewer bits, for the sound of older hardware. `24 BIT`,
 where it starts, is FM Lab as it is. `16 BIT` is the CD, `12 BIT` the DX7's own DAC and the late-'80s
 samplers, and `8 BIT` the home computers before them. The voices are rounded to the coarser step before the
-filter and the effects, so the filter, the echoes and the reverb tails stay smooth, the way old hardware
+effects, so the echoes and the reverb tails stay smooth, the way old hardware
 sounds through modern effects.
 
 The steps are measured against full scale, as an old DAC's were, and a single note uses only part of it. A
@@ -405,69 +404,12 @@ hiding it. Any operator with `A M SENS` above zero loses about a tenth of its le
 zero: Dexed's sensitivity curve does not start at nothing. Raising a sensitivity with no depth is not
 silent, only steady.
 
-## Operator waves
-
-A DX7 operator is always a sine. Yamaha's next generation of FM, the TX81Z and the DX11, gave each operator a
-choice of eight shapes, and so does FM Lab: `WAVE` is the fourth knob under a tap of **EDIT**, and the fourth
-row of the OPERATOR page.
-
-| Wave | What it is | What you hear on its own |
-| --- | --- | --- |
-| `SINE` | the DX7's, and where every operator starts | the fundamental alone |
-| `HALF SINE` | the top half, then silence | a strong second harmonic: hollow and reedy |
-| `ABS SINE` | the top half twice | an octave up, and only that octave's harmonics |
-| `QUARTER` | the rising quarter, then a gap, twice | an octave up, and buzzy |
-| `ALT SINE` | a whole sine in the first half, then silence | nasal, pushed up an octave |
-| `CAMEL` | two humps in the first half, then silence | thinner again |
-| `SQUARE` | up, then down | the odd harmonics only: hollow, clarinet-like |
-| `SAW` | a ramp | every harmonic: bright and buzzy |
-
-The thing worth finding out is what a shape does as a *modulator* rather than a carrier. A sine modulator
-makes sidebands at the carrier plus and minus whole multiples of its frequency; a modulator that already has
-harmonics of its own makes sidebands off every one of them, so a little `LEVEL` on a `SAW` modulator does what
-a lot of `LEVEL` on a sine would, and more densely. Put the spectrum up and turn one.
-
-While **EDIT** has the knobs, the selected operator's box draws its wave, as tall as its `LEVEL`. On the
-diagram any operator that is not a sine wears a small mark of its shape in the corner of its box, so a voice
-that uses them says so at a glance. The knob goes round in a ring: past `SAW` is `SINE` again.
-
-Every wave peaks at the same level as the sine. `SQUARE` and `SAW` are drawn sharp-edged, with nothing
-smoothing them, so on high notes their top harmonics fold back down into the audible range as a metallic
-fizz — which is worth hearing once, and is the reason most of their uses are low.
-
-The waves are saved with the voice, in three bits of the bank format that the DX7 leaves unused, so a bank
-saved here still loads on a DX7 or in Dexed — every operator just plays as a sine there. Two things follow.
-A **single voice** dump has no spare bits, so a voice sent or received on its own is all sines. And a bank
-from elsewhere that happens to have something in those bits will play the waves it says.
-
-## The filter
-
-A DX7 has no filter, and FM does not need one: a modulator's level already decides how bright a sound is. That
-is exactly why there is one here. It is the other way of shaping a sound — the subtractive way, the way almost
-every other synth works — sitting right next to the FM way, so you can hear what each is good at. Take the top
-off a bright patch with `LOW PASS`, then try to get the same thing by turning a modulator down. The two sound
-different, and why they do is a good part of what FM is: the filter only takes away partials that are already
-there, while the modulator stops making them.
-
-It is one filter on the finished sound, after every voice: `LOW PASS`, `BAND PASS` or `HIGH PASS`, or `OFF`,
-which is where it starts and where it costs nothing at all. `CUT` runs from 20 Hz to 20 kHz evenly by
-pitch, so a click is about half an octave, and the cells say the frequency it is at. `RESO` raises a peak at
-the cutoff, from none at all to one about 21 dB tall, and the bottom half of the knob is the subtle half.
-
-It lives on the spectrum, HOME's second screen, because that is where you can watch it work. There, whenever
-no tap has the knobs, they are `CUT RESO TYPE SPAN`, the title says `FILTER`, and its curve is drawn in green
-over the live spectrum. `TYPE` goes round, past `HIGH PASS` to `OFF` and back to `LOW PASS`. The partials
-under the slope are the ones it is taking away, and with `RESO` up you can watch one of them stand up as the
-peak crosses it. With the filter `OFF` the curve is a flat line. None of it is an operator's, so the black keys
-go on playing. The curve is the filter's own arithmetic rather than a sketch of a filter, so a peak is as tall
-on the screen as it is in the sound.
-
-Like [the global envelope](#one-envelope-over-everything) it belongs to the instrument and not to the voice,
-so it is saved with the octave, it is under every voice you load, and a bank saved here stays a true DX7 dump.
+Operators use sine waves, as on the DX7 and DX7II. Banks saved by older FM Lab builds still
+load. Their extra operator shapes are ignored, and new exports clear the former extension bits.
 
 ## Effects
 
-Four effects on the finished sound, after the filter: `CHORUS`, `PHASER`, `DELAY` and `REVERB`. They are not
+Four effects on the finished sound: `CHORUS`, `PHASER`, `DELAY` and `REVERB`. They are not
 FM, and they are not here to teach it; they are here because a sound you are learning on is easier to listen
 to in a room than in a box, and because hearing how much of a patch's character was the reverb is a lesson too.
 
@@ -489,7 +431,7 @@ after it is stereo. A `TIME` turned while the delay is sounding glides to the ne
 rather than clicking. The reverb is four delay lines feeding each other through a Hadamard matrix, after
 four diffusers; the idea is the one dxsloop's reverb uses, the code is new.
 
-They are saved with the filter and the octave, as the instrument's and not the voice's, so a bank saved here
+They are saved with the octave, as the instrument's and not the voice's, so a bank saved here
 is still a true DX7 dump. They come after the analyser's tap, so the spectrum and the scope show the sound
 going into them.
 
@@ -579,11 +521,9 @@ playhead. It gives up its number while it is doing this; the white ring has alre
 is. That curve has LEVEL baked into it the same way the ENVELOPE page's does, so turning LEVEL with nothing
 playing at all visibly collapses the shape — which is the one thing the bar could never show you, because
 with no note held a bar is empty. Tap **EDIT** instead and the same box draws the operator's
-[wave](#operator-waves), as tall as its `LEVEL`.
+sine, as tall as its `LEVEL`.
 
 **HOME again draws the spectrum.** This is the one screen here purely to teach, and it is worth the stare.
-
-<p align="center"><img src="docs/spectrum.png" width="240" alt="FM Lab's FILTER screen: the spectrum of BRASS held at C4 over 0 to 5 kHz, a row of bars falling away to the right, each one standing under a tick of the harmonic ruler along the top edge, with the filter switched off drawn as a flat green line and CUT RESO TYPE SPAN along the bottom"></p>
 
 FM makes its harmonics by a rule you can write down: a carrier at *fc* modulated at *fm* grows sidebands at
 *fc* ± *k·fm*, and the number of them loud enough to matter grows with how hard you are modulating. That is
@@ -594,7 +534,7 @@ are the same thing.
 
 The axis is linear and not logarithmic, which is the point. A log axis would fit 20 Hz to 20 kHz on the screen
 at once, but it squeezes the sidebands closer together the higher they go, and the even spacing is exactly the
-structure worth seeing. The span is the fourth knob here, `SPAN`, beside [the filter](#the-filter)'s three:
+structure worth seeing. The fourth knob, `SPAN`, sets the frequency range to
 1, 2, 5, 10 or 20 kHz, named in the line underneath the drawing. It is remembered across a power cycle.
 
 The ticks along the top edge are whole multiples of the note you are playing, the first one taller and
@@ -620,9 +560,7 @@ and then folds over on itself, and the spectrum one press away is the same thing
 It stands still because it is locked to the note you played: the screen is two cycles of it, starting each
 time at the same rise through zero, and the time across the screen is written in the top corner. Below about
 C3 two cycles no longer fit in the 23 ms it keeps, so it shows one, and below F2 it shows all 23 ms as they
-come. The height follows the loudness, so a quiet sound fills the screen as well as a loud one. A `SQUARE`
-leans rather than sitting flat, and that is true rather than a fault: the output has a high pass at about
-34 Hz to keep it centred, and a flat top is the one shape that shows it.
+come. The height follows the loudness, so a quiet sound fills the screen as well as a loud one. A 34 Hz DC blocker keeps the audio centred.
 
 **ENV draws the envelope, to scale.** This is the part of a DX7 that catches everyone out: a *rate* is a
 speed, not a time, so the same rate takes longer the further it has to travel, and four equal-looking rates
@@ -702,9 +640,94 @@ and press **SAVE** if you want to keep it. A dump with a bad checksum is refused
 flash is touched. The FM-1 also answers the two standard dump requests, the bank request with the bank you
 are in, so any librarian that can talk to a DX7 can read its banks back one at a time.
 
-One limitation worth knowing: the FM-1 holds **one** SysEx message at a time, so a file written as 32
-back-to-back single-voice dumps — which many bank files found online are — will mostly be dropped. `syx.py`
-paces them and tells you what the file is; a real bulk dump is the thing to send.
+The DX7II sends supplemental data before its base dump. FM Lab accepts ACED followed by VCED
+and AMEM followed by VMEM without a pause between the two messages. It pairs the next matching
+Yamaha bulk dump on the same device number within two seconds. Standalone ACED and ACED
+parameter changes update the current edit buffer. Voice supplements follow SAVE and A/B.
+Bank supplements are stored alongside the original-format bank record.
+
+Request format 05 for ACED or 06 for AMEM. FM Lab also accepts the universal 7E
+`LM  8973AE` and `LM  8973AM` requests. Request the supplement and base dump separately,
+in that order. Formats 00 and 09 return the original voice and bank formats.
+
+The voice engine uses supplemental bend range, step and mode, pitch-envelope range, velocity
+and rate scaling, controller routing, random pitch, extended AMS, mono/poly and unison.
+Glide uses the pitch-envelope rate curve. Mono selects fingered or full-time glide. Poly
+selects whether pedal-held voices retain their pitch or follow the new note. Four-voice
+unison shares FM Lab's eight synth voices. DX7II modulation assignments run alongside
+FM Lab's MIDI-learn routes.
+
+An MCRYE edit dump activates its tuning for playback. FM Lab also accepts an individual
+MCRYC cartridge record as the active table. MCRYM dumps use two independent internal tuning
+slots, numbered 0 and 1 on the wire. Requesting a numbered slot returns its saved table.
+The Performance Edit tuning selector recalls either user slot or a factory tuning.
+Factory temperaments use Yamaha's published intervals, rounded to the SysEx tuning grid.
+The 24- and 48-step equal divisions use middle C as the anchor pending hardware comparison.
+FKSYE and FKSYC dumps supply fractional scaling for operators enabled in the current voice.
+The active tuning and scaling tables can be edited by Yamaha parameter messages. FM Lab
+saves them in a separate record in its settings sector once the instrument is quiet.
+The active tables and both numbered tuning slots are restored at startup.
+When a voice uses fractional scaling, SAVE also attaches the active table to that
+voice. Selecting the saved voice recalls its table, and A/B keeps each side's table.
+The existing flash map has room for up to 11 distinct scaling tables per
+32-voice bank. Voices can share a table. Adding a twelfth distinct table reports
+`SCALING BANK FULL`. Importing a replacement
+VMEM bank clears that bank's previous scaling associations.
+
+The Yamaha bank-half marker selects half 0 or 1 of the current pair of FM Lab banks
+(U1/U2, U3/U4, U5/U6 or U7/U8). It applies to the next matching VMEM dump or request
+within two seconds. The USB receiver accepts the marker on either side of AMEM and
+keeps the original order before VMEM.
+
+DX7II performance edit, performance bank and system setup dumps are retained for SysEx
+exchange. System Setup supplies master tuning, the SysEx device number and enable switch, and the
+unmarked bank half for sending or receiving. Yamaha channel settings cover transmit
+enable and channel, Voice A receive channel and omni, odd/even incoming keys, local
+keyboard control, and disabling outgoing Program Change. Note Off uses the channel on
+which Note On was sent, even if System Setup changes while the key is down.
+Yamaha Program Change transmit modes include Off, Normal and the programmable
+64-entry map. In Yamaha voice mode, incoming programs 0–63 address the current
+internal bank pair. Programs 64–127 select cartridge voices in U7/U8.
+U7/U8 retain the usual FM Lab SAVE and bank-transfer workflow. Select a voice
+in that pair before importing or requesting the cartridge performance bank.
+
+Performance Edit and System Setup can assign external CCs to CS1 and CS2.
+They can change operator and envelope parameters, algorithm, feedback, LFO,
+portamento time and total volume. FM Lab also uses Yamaha's assignable Voice A
+MIDI IN controller for AMEM routing, and supports FC1 acting as CS1. Balance,
+pan selection and dual detune are reserved for performance mixing. The live memory-protect setting guards voice
+bank writes and internal tuning slots. Receiving a Performance Edit dump enters performance
+mode. Single mode selects Voice A from the current internal bank pair and applies
+its note shift, total volume and tuning. Dual mode loads Voice A and Voice B, plays
+both from the same keys and mixes them with the saved balance. The two voices share FM Lab's 16-voice pool and effect chain. Each layer uses its own
+patch, MIDI receive channel, pedal state, modulation, bend, tuning enable and fractional
+scaling. Polyphonic glide and pedal-held Follow run for each part. Dual detune moves the
+ratio operators in opposite directions. Mixed-output pan and the Pan Level controls use
+Voice A's LFO, last velocity or last note. Dual has a shared Pan envelope and
+independent mono key stacks. Pan modes 1–3 separate the dry A/B signals to left/right.
+The shared effects still process their stereo centre, with dry separation
+restored at the output.
+
+With MIDI Program Change enabled, performance mode recalls single or dual internal
+entries from the 32 internal or 32 cartridge performances. Voice references may mix
+the selected internal bank pair and cartridge banks U7/U8. The preset encoder returns
+to voice mode. Split assignments remain available for SysEx exchange.
+
+RAM4 tuning dumps can carry 63 tables, and scaling dumps carry 32 tables per
+bank half. FM Lab can receive and request both multi-record formats. Performance
+tuning selection can recall a cartridge tuning. Voice scaling uses the saved
+per-voice table first and otherwise looks up the matching slot in the RAM4 half.
+The cartridge writer uses the flash gap between OTA staging and the voice banks.
+The cartridge performance bank uses the final sector of that gap.
+It refuses to erase any region that contains data it cannot identify as FM Lab's.
+
+The 16-voice pool allows up to eight ordinary dual notes or four single-patch
+four-lane unison notes in source. The expanded pool and cartridge transfers still
+need an FM-1 timing and resource check.
+
+Ordinary SysEx still has one general receive slot. A file made of 32 single-voice dumps addresses
+the editor 32 times; use a 32-voice bulk dump to fill the bank. `syx.py` can identify and pace the
+individual messages.
 
 If you write your own librarian, note that RtMidi on Windows gives WinMM only 4 × 1024 bytes of SysEx input
 buffer and drops a longer message *with no error at all* — the FM-1 says `BANK 1 SENT` and nothing arrives.
@@ -830,9 +853,8 @@ tests/run_host.sh tests/fast.txt          # four clicks, against four clicks wit
 tests/run_host.sh tests/corners.txt       # the battery and the HOME pips, by the pixel
 tests/run_host.sh tests/global.txt        # the envelope over the whole voice, screens, sound, on and off
 tests/run_host.sh tests/lfo.txt           # depth against sensitivity, by ear; the page, the tap, GLOBAL
-tests/run_host.sh tests/fx.txt            # the filter, harmonic by harmonic, on the spectrum; FX's tap and hold
+tests/run_host.sh tests/fx.txt            # FX's tap and hold
 tests/run_host.sh tests/effects.txt       # chorus, phaser, delay and reverb, by ear
-tests/run_host.sh tests/waves.txt         # the operator waves, harmonic by harmonic; drawn, and saved
 tests/run_host.sh tests/scope.txt         # the waveform screen, by its trace
 tests/run_host.sh tests/play.txt          # the arpeggiator, the looper and the step view, by ear and by pixel
 tests/run_host.sh tests/pitch.txt         # PIT and the pitch envelope: an octave by zero crossings, and its switch
@@ -950,7 +972,7 @@ needs to see. The checks are the two halves of the difference: a tap must leave 
 while renaming the banner and relabelling all four knob cells, and a hold must replace the screen entirely.
 Then it proves the knobs really are the page's rows and not a copy of them — `ATK` turned to 40 has to read
 as rate 1 of 59 when you go and look at the raw bank — that two operators get different numbers, that all
-four **EDIT** cells are named, the fourth `WAVE`, that **HOME** hands the knobs back, and, from the
+four **EDIT** cells are named, the fourth `MODE`, that **HOME** hands the knobs back, and, from the
 run's own MIDI log, that the `OP` keys sent nothing while a white key played and sounded normally.
 
 `tests/lfocheck.py` makes the claim the LFO section rests on by playing the same note three times — depth
@@ -966,20 +988,8 @@ The layout it checks from the audio as much as the screen, because a key that po
 black keys have to play on the LFO page's banks and fall silent under a tap; `GLOBAL` has to swap the knobs,
 the title and the picture, a second tap there has to change the picture and not the knobs, and an `OP` key
 has to put everything back. Changing the wave has to change the plot, and changing it back has to give the
-same pixels — which is what says the picture is a function of the bytes. Last, it walks to OPERATOR 3/4 and
+same pixels — which is what says the picture is a function of the bytes. Last, it walks to OPERATOR 2/4 and
 reads `A M SENS` off its own row, full, which proves the one knob under the tap wrote that operator's byte.
-
-`tests/fxcheck.py` measures the filter on one steady note, `ORGAN` on middle C, by the level of its
-harmonics: once with the filter off, and then through each setting, so that the voice cancels out and the
-difference is the filter. `LOW PASS` at 230 Hz has to keep the fundamental within a dB and take more than
-20 dB off the eighth harmonic, two octaves up; `HIGH PASS` at 1.86 kHz has to do the opposite; `LOW PASS` set
-right on a partial has to leave it 3 dB down, which is what a cutoff means; and full `RESO` there has to stand
-it up by more than 15 dB without touching the fundamental. It measures 26, 46, 2.9 and 24. On the screen, the
-spectrum has to have the filter's knobs and its curve, flat while `OFF` and bent once it is not, `TYPE` has to
-change the curve and not the knobs and go round to `OFF`, and the scope has to have no curve. Then **FX**: a tap
-has to put the four `MIX` knobs under the same diagram, a second tap and **SELECT** have to change nothing,
-**HOME** has to take them off, and a hold has to give the page, its own button walking the four effects and the
-next hold opening where the last one left off.
 
 `tests/effectscheck.py` plays `INIT VOICE`, one sine, through each effect on its own. Dry, both sides have to
 be the same to the sample. `CHORUS` has to part them; `PHASER` has to make the held note swell and dip by more
@@ -988,19 +998,10 @@ and again after that on the feedback; `REVERB` half in has to keep the note abou
 is wide and dies away. With every `MIX` back at 0 the output has to be the dry note again, the same on both
 sides to the sample, with nothing of the effects left over.
 
-`tests/wavescheck.py` plays `INIT VOICE`, one sine carrier on its own, through each wave on middle C and
-measures the harmonics against what the shape has to have: `SINE` none; `HALF SINE` a second 7.5 dB down and
-no third; `ABS SINE` nothing at the note and everything an octave up; `SQUARE` a third 9.5 dB down and no
-second; `SAW` a second 6 dB down and a third 9.5 dB down. Those are the textbook numbers, and it hits them to a
-tenth of a dB. On the screen, every wave has to draw differently in the box, `LEVEL` has to shrink it, the knob
-has to wrap both ways, and on plain HOME a saw has to change a few pixels of its box and nothing else. Then it
-saves the voice, leaves the slot and comes back, and the mark and the harmonics have to be the saw's still.
-
 `tests/scopecheck.py` reads the waveform screen's white trace as one height per column. Nothing playing has to
 be a flat line on the middle; `INIT VOICE` on middle C has to fill the height, cross the middle downwards
 exactly twice, and start at zero on the way up; and two pictures a tick apart have to be within a pixel or two,
-which is the trigger doing its job. A `SQUARE` has to jump across the middle rather than pass through it —
-three columns near zero against the sine's forty-eight. A tap of **FX** has to leave the waveform where it is,
+which is the trigger doing its job. A tap of **FX** has to leave the waveform where it is,
 and so does **HOME**, taking the knobs back; and the title has to be the scope's own.
 
 `tests/playcheck.py` finds every note by where it starts and names it by its pitch. The arpeggiator has to play

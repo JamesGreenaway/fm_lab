@@ -43,13 +43,14 @@ values. There is no separate commit-performance-values gesture.
 | 2 | CC7 | Volume | 100% |
 | 3 | CC11 | Expression | 100% |
 | 4 | CC10 | Pan | 100% |
-| 5 | CC74 | Cutoff | 100% |
-| 6 | CC71 | Resonance | 100% |
+| 5–6 | OFF | NONE | 100% |
 | 7 | CC91 | Reverb mix | 100% |
 | 8 | CC93 | Chorus mix | 100% |
 | 9 | Channel pressure | Vibrato | 12% |
 | 10 | Channel pressure | Brightness | 25% |
 | 11..16 | OFF | NONE | 100% |
+
+Older saved assignments to the removed cutoff and resonance destinations are disabled on load.
 
 All default polarities are positive. A source can drive several destinations simultaneously.
 Replace a default slot to change that controller's usual behavior; adding another slot does not
@@ -66,17 +67,16 @@ Vibrato shares the existing patch LFO waveform/rate/key sync, and FM's LFO delay
 depth without replacing saved pitch modulation. Its 12% default is about 24 cents at full input.
 FM brightness increases modulator gain; algorithms with only parallel carriers may not brighten.
 WT brightness offsets both wavetable positions; the timbre change depends on the selected tables.
-Cutoff affects sound only when a filter type other than OFF is selected.
 Volume and expression multiply; their startup values are full, while wheel/pressure/bend start at zero.
 CC10 value 64 is exact center; 0/127 are left/right. OUTPUT MONO folds both panned sides onto both outputs.
 
-Common destinations include vibrato, amplitude, volume, expression, pan, cutoff, resonance,
+Common destinations include vibrato, amplitude, volume, expression, pan,
 brightness and all four effects' mixes. WT adds oscillator position/level/tuning/position-envelope,
 both ADSRs, LFO rate/depth, filter tracking/envelope, velocity and effect parameters.
 FM adds six operators' level/coarse/fine, feedback, native LFO rate/pitch/amplitude depth,
 global ADSR, effect parameters and EG bias. To modulate native FM pitch depth with its saved
 sensitivity instead of independent vibrato, assign LFO PITCH.
-Operator mute switches remain authoritative. Filter OFF and FM global-envelope OFF stay off;
+Operator mute switches remain authoritative. FM global-envelope OFF stays off;
 effect mix controllers can activate their effects without changing the saved mix.
 
 ## Fixed messages and channel policy
@@ -87,7 +87,7 @@ pedal-held voices, then physical held voices. Mono retains physical last-note fa
 Program changes retain controller/pedal/mapping state without abandoning deferred releases.
 Note-on velocity zero is note-off.
 
-CC120 **All Sound Off** immediately silences voices and effect/filter/decimator/click history,
+CC120 **All Sound Off** immediately silences voices and effect/decimator/click history,
 and stops generators. It preserves controller/pedal values; new notes still obey a held pedal.
 CC123 **All Notes Off** releases note ownership and stops generators, honoring sustain and normal release.
 CC121 **Reset All Controllers** releases sustain and resets wheel, pressure, bend and expression

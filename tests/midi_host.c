@@ -14,9 +14,10 @@ static void reset(void)
     memset(dxv,0,sizeof dxv); memset(vst,0,sizeof vst); memset(genv,0,sizeof genv);
     memset(&xs,0,sizeof xs); xs.ph_a = PH_A[PH_LO >> 8];
     memset(ui,0,sizeof ui); memcpy(&ui[UI_FX],fx_defaults,sizeof fx_defaults);
-    ui[UI_GDEC] = 50; ui[UI_GSUS] = ui[UI_GREL] = 99; ui[UI_GOFF] = 1; ui[UI_FCUT] = 60;
+    ui[UI_GDEC] = 50; ui[UI_GSUS] = ui[UI_GREL] = 99; ui[UI_GOFF] = 1;
     memset(sq_left,0,sizeof sq_left); seq_run = arp_on = rec = chord_n = arpkeys = rkeys = 0;
     sq_n = 0; arp_note = 0xFFu; clk_a = 0; midi_silence = 1;
+    edit_has_amem = global_monomode = 0;
     opmute = pcur = modified = 0; dx_os = os_want = 0; sr_hz = FS; crush_sh = out_mono = 0;
     dx_init_voice(edit); memcpy(other,edit,sizeof edit); patch_publish();
     glo_sync(); flt_sync(); fx_sync(); pl_sync();
@@ -64,11 +65,56 @@ int main(void)
     send(0x80,60,0); audio(1); CHECK(vst[0].sustained && !mheld,"mono last key sustains");
     send(0xB0,121,0); audio(80); CHECK(!v_lit && !midi_sustain,"reset controllers releases mono pedal ownership");
 
+    reset();
+    edit_has_amem = 1;
+    memcpy(edit_amem, dx7ii_default_amem, sizeof edit_amem);
+    edit_amem[6] = 1u << 4; patch_publish();
+    send(0x90,64,100); send(0x90,60,100); audio(1);
+    CHECK(dxv[0].bend_blocked && !dxv[1].bend_blocked,"LOW bends only the lowest held key");
+    edit_amem[6] = 2u << 4; patch_publish(); audio(1);
+    CHECK(!dxv[0].bend_blocked && dxv[1].bend_blocked,"HIGH bends only the highest held key");
+    send(0xB0,64,127); send(0x80,64,0); audio(1);
+    CHECK(dxv[0].bend_blocked && !dxv[1].bend_blocked,"HIGH follows held keys past a sustained voice");
+    edit_amem[6] = 3u << 4; patch_publish(); audio(1);
+    CHECK(dxv[0].bend_blocked && !dxv[1].bend_blocked,"KEY ON excludes sustained-only notes");
+    edit_amem[6] = 0; patch_publish(); audio(1);
+    CHECK(!dxv[0].bend_blocked && !dxv[1].bend_blocked,"NORMAL includes sustained notes");
+
+    reset();
+    edit_has_amem = 1;
+    memcpy(edit_amem, dx7ii_default_amem, sizeof edit_amem);
+    edit_amem[5] |= 1u; patch_publish();
+    send(0x90,60,100); send(0x90,64,100); audio(1);
+    CHECK(monomode && mheld == 2u && vst[0].note == 64,"DX7II mono follows the latest note");
+    send(0x80,64,0); audio(1);
+    CHECK(vst[0].note == 60u && vst[0].held,"DX7II mono falls back to the remaining key");
+    ev_push(EV_MONO,1,0);
+    edit_amem[5] &= (uint8_t)~1u; patch_publish(); audio(1);
+    CHECK(!monomode && !mheld,"DX7II poly overrides the FM Lab mono setting");
+    edit_has_amem = 0; patch_publish(); audio(1);
+    CHECK(monomode,"a plain DX7 voice restores the FM Lab mono setting");
+
     reset(); memcpy(base,edit,sizeof base);
     send(0xE0,0,0); audio(4); CHECK(mi_pitch() == -512,"negative 14-bit bend endpoint");
     send(0xE0,127,127); audio(4); CHECK(mi_pitch() == 512,"positive 14-bit bend endpoint");
     send(0xE0,0,64); audio(4); CHECK(!mi_pitch(),"bend center is exact");
     mi_range_turn(10); send(0xE0,127,127); audio(4); CHECK(mi_pitch() == 12*256,"adjustable bend range");
+    memcpy(edit_amem, dx7ii_default_amem, sizeof edit_amem);
+    edit_amem[5] = 7u << 2; edit_has_amem = 1; patch_publish(); audio(1);
+    CHECK(voice_bend() == 7*256,"DX7II voice bend overrides FM Lab global range");
+    edit_amem[5] = 0; patch_publish(); audio(1);
+    CHECK(!voice_bend(),"DX7II zero bend range disables continuous pitch bend");
+    edit_amem[6] = 3; patch_publish(); audio(1);
+    send(0xE0,0,96); audio(4); CHECK(voice_bend() == 6*256,"DX7II bend snaps to whole steps");
+    send(0xE0,0,32); audio(4); CHECK(voice_bend() == -6*256,"DX7II stepped bend is symmetric");
+    send(0xE0,127,127); audio(4);
+    edit_amem[4] = 10; edit_amem[24] = 7; patch_publish();
+    send(0x90,60,81); audio(1);
+    CHECK(dxv[0].peg_shift == 3 && dxv[0].peg_velocity == 81,"DX7II pitch envelope range and key velocity reach voice");
+    CHECK(dxv[0].penv.rate_scale == 11,"DX7II pitch envelope scales rates by note");
+    send(0x80,60,0); audio(1);
+    edit_has_amem = 0; patch_publish(); audio(1);
+    CHECK(voice_bend() == 12*256,"DX7 voice restores FM Lab global bend range");
     send(0x90,60,100); audio(1); send(0xB0,1,127); audio(4);
     CHECK(dxv[0].controller_vibrato > 0,"wheel adds patch-LFO vibrato");
     send(0xB0,1,0); audio(4); CHECK(!dxv[0].controller_vibrato,"zero wheel restores programmed modulation");
@@ -79,7 +125,7 @@ int main(void)
     mi_slot = 10; mi_group_turn(2); mi_toggle_learn(); send(0xB0,21,20); audio(4);
     phase = dxv[0].lfo.phase; delay = dxv[0].lfo.delaystate;
     send(0xB0,21,100); mi_tick(64);
-    { flt_t f; fx_t x; fm_midi_prepare(&f,&x); }
+    { fx_t x; fm_midi_prepare(&x); }
     CHECK(dxv[0].lfo.phase == phase && dxv[0].lfo.delaystate == delay,
           "temporary operator updates preserve LFO phase and delay progress");
     CHECK(!memcmp(edit,base,sizeof base) && !modified,"live modulation leaves native sound/wave bytes unmodified");
@@ -87,18 +133,8 @@ int main(void)
     CHECK(!midi_voice[5u*21u+16u] && (dxv[0].controller_mutes & (1u << 5)),
           "controller level/brightness routing cannot unmute a switched-off operator");
 
-    reset(); audio(1); send(0xB0,74,127); audio(1);
-    CHECK(mi_value(MI_CUTOFF,60*256,0,99*256) > 60*256 &&
-          mi_value(MI_CUTOFF,60*256,0,99*256) < 99*256,"first filter CC crossfades from the saved base value");
-    audio(4); send(0xB0,71,127); send(0xB0,91,100); send(0xB0,93,80); audio(4);
-    { const param_t cutoff = {"CUTOFF",0,P_UI,UI_FCUT,99,K_HZ};
-      p_turn(&cutoff,-1); glo_sync(); audio(4);
-      CHECK(mi_value(MI_CUTOFF,ui[UI_FCUT]*256,0,99*256) == ui[UI_FCUT]*256,
-            "front-panel parameter edits take control back from MIDI"); }
-    send(0xB0,74,127); audio(4);
-    CHECK(mi_value(MI_CUTOFF,ui[UI_FCUT]*256,0,99*256) == 99*256,
-          "the next MIDI movement reactivates the mapping");
-    { flt_t f; fx_t x; fm_midi_prepare(&f,&x);
+    reset(); send(0xB0,91,100); send(0xB0,93,80); audio(4);
+    { fx_t x; fm_midi_prepare(&x);
       CHECK(x.rv_mix > 0 && x.ch_mix > 0 && (x.on & 9u) == 9u,"CC91/93 enable live effects without editing global settings"); }
     mapping = mi_config;
     send(0xB0,7,63); send(0xB0,10,0); send(0xB0,11,0); send(0xD0,100,0); audio(4);
@@ -122,15 +158,12 @@ int main(void)
           "negative pressure amplitude depth reaches the stereo gain path");
     send(0xD0,0,0); audio(4);
     CHECK(mi_left.current == 32768 && mi_right.current == 32768,"zero pressure adds no amplitude modulation");
-    mi_config.route[10] = (mi_route_t){MI_PRESSURE,MI_CUTOFF,50,1};
-    mi_publish(); send(0xD0,127,0); audio(4);
-    CHECK(mi_value(MI_CUTOFF,60*256,0,99*256) == 2688,"pressure also modulates cutoff with depth and polarity");
     reset(); send(0xB0,64,127); send(0x90,60,100); audio(1); send(0xB0,123,0); audio(1);
     CHECK(v_lit && vst[0].sustained && !vst[0].held,"All Notes Off honors sustain");
     send(0xB0,64,0); audio(80); CHECK(!v_lit,"All Notes Off finishes normal release on pedal-up");
     send(0xB0,91,100); send(0xB0,93,100); send(0x90,64,100); audio(80);
     send(0xB0,64,127); send(0xB0,120,0); memset(out,0,sizeof out); app_audio(out,256);
-    for (i = 0; i < 512u; i++) CHECK(!out[i],"All Sound Off clears voices, decimator, filter and effect tails immediately");
+    for (i = 0; i < 512u; i++) CHECK(!out[i],"All Sound Off clears voices, decimator and effect tails immediately");
     CHECK(midi_sustain,"All Sound Off preserves the pedal/controller setting");
     send(0x90,60,100); send(0x80,60,0); audio(1);
     CHECK(vst[0].sustained,"new notes honor the preserved pedal after hard silence");
@@ -184,7 +217,8 @@ int main(void)
                 }
             }
         }
-        for (n = 0; n < MI_TARGET_COUNT; n++) CHECK(seen[n],"every stored destination remains reachable");
+        for (n = 0; n < MI_TARGET_COUNT; n++) CHECK(seen[n] == (n != MI_LEGACY_CUTOFF && n != MI_LEGACY_RESONANCE),
+                  "only active destination IDs remain reachable");
         mi_config.route[10].target = saved_target; mi_drawn = ~0u;
     }
     mi_open_editor(); mi_toggle_learn(); mapping = mi_config; mi_slot_turn(1);

@@ -143,13 +143,22 @@ static struct {
 } usb;
 
 #if FELUCCA_OTA
-/* M-UPGRADE SysEx (ota.c): one received frame at a time (7-bit bytes between
- * F0 and F7; frames arriving while one is pending are dropped, the host
- * retries), and a TX ring of SysEx event packets sent before any MIDI.
+/* M-UPGRADE and voice SysEx: one general-purpose receive slot and a TX ring
+ * of SysEx event packets sent before any MIDI. Keep DX7II supplements in a
+ * separate slot so their matching voice/bank can arrive without a pause.
  * The updater's own frames are at most 640 bytes; the buffer is sized for the
  * largest thing the app might also want to see here, a 32-voice DX7 bulk dump
  * (43 0n 09 20 00 + 4096 + checksum = 4102 bytes between the F0 and the F7). */
-static uint8_t sx_frame[4160];
+/* A RAM4 bulk frame contains up to 63 tuning records under one header. */
+static uint8_t sx_frame[16960] __attribute__((section(".pool")));
+/* Universal AMEM is the largest supplement: header, 10-byte ID, 1120 data,
+ * checksum, excluding F0/F7. */
+static uint8_t sx_supplement[1136];
+static volatile uint32_t sx_supplement_len;
+static uint8_t sx_bank_marker[5];
+static volatile uint8_t sx_bank_marker_ready;
+static uint8_t sx_marker_after_supplement, sx_read_slot;
+enum { SX_READ_FRAME, SX_READ_SUPPLEMENT, SX_READ_MARKER };
 static uint32_t sx_pos;
 static volatile uint32_t sx_frame_len;
 static volatile uint8_t sx_ready, sx_collect, sx_busy;
@@ -675,6 +684,24 @@ stall:
 }
 
 /* SysEx assembly: only short commands matter here */
+#if FELUCCA_OTA
+static int sysex_is_dx7ii_supplement(void)
+{
+    if (sx_pos < 5u || sx_frame[0] != 0x43u || (sx_frame[1] & 0x70u))
+        return 0;
+    if (sx_frame[2] == 0x05u)
+        return sx_pos == 55u && sx_frame[3] == 0u && sx_frame[4] == 49u;
+    if (sx_frame[2] == 0x06u)
+        return sx_pos == 1126u && sx_frame[3] == 0x08u && sx_frame[4] == 0x60u;
+    if (sx_frame[2] != 0x7eu)
+        return 0;
+    return (sx_pos == 65u && !memcmp(sx_frame + 5, "LM  8973AE", 10))
+        || (sx_pos == 1136u && !memcmp(sx_frame + 5, "LM  8973AM", 10))
+        || (sx_pos == 272u && !memcmp(sx_frame + 5, "LM  MCRY", 8))
+        || (sx_pos == 508u && !memcmp(sx_frame + 5, "LM  FKSY", 8));
+}
+#endif
+
 static void sysex_byte(uint8_t b)
 {
     static const uint8_t UBOOT_KEY[6] = {0xF0, 0x22, 0x24, 0x35, 0x7D, 0xF7};
@@ -718,9 +745,22 @@ static void sysex_byte(uint8_t b)
                  usb.sysex[4] == 0x7F)
             usb.ota_req = 1;
         else if (sx_collect && sx_pos) {
-            sx_frame_len = sx_pos;
-            RING_PUBLISH();
-            sx_ready = 1;                               /* main loop: ota_take() / ed_service() */
+            if (!sx_bank_marker_ready && sx_pos == sizeof sx_bank_marker &&
+                sx_frame[0] == 0x43u && (sx_frame[1] & 0x70u) == 0x10u &&
+                sx_frame[2] == 0x19u && sx_frame[3] == 0x4du && sx_frame[4] <= 1u) {
+                memcpy(sx_bank_marker, sx_frame, sizeof sx_bank_marker);
+                sx_marker_after_supplement = sx_supplement_len != 0u;
+                RING_PUBLISH();
+                sx_bank_marker_ready = 1;
+            } else if (!sx_supplement_len && sysex_is_dx7ii_supplement()) {
+                memcpy(sx_supplement, sx_frame, sx_pos);
+                RING_PUBLISH();
+                sx_supplement_len = sx_pos;
+            } else {
+                sx_frame_len = sx_pos;
+                RING_PUBLISH();
+                sx_ready = 1;
+            }
         }
         sx_collect = 0;
 #endif
@@ -858,18 +898,47 @@ static int ota_wire_send(const uint8_t *p, uint32_t n)   /* F0..F7 -> USB-MIDI S
 }
 static int ota_frame_get(const uint8_t **p, uint32_t *n)
 {
-    if (!sx_ready)
+    uint8_t frame_ready = sx_ready, marker_ready;
+    uint32_t supplement_len;
+    do {
+        marker_ready = sx_bank_marker_ready;
+        supplement_len = sx_supplement_len;
+    } while (marker_ready != sx_bank_marker_ready);
+    if (marker_ready) {
+        RING_PUBLISH();
+        if (!supplement_len || !sx_marker_after_supplement) {
+            sx_read_slot = SX_READ_MARKER;
+            *p = sx_bank_marker;
+            *n = sizeof sx_bank_marker;
+            return 1;
+        }
+    }
+    if (supplement_len) {
+        RING_PUBLISH();
+        sx_read_slot = SX_READ_SUPPLEMENT;
+        *p = sx_supplement;
+        *n = supplement_len;
+        return 1;
+    }
+    if (!frame_ready)
         return 0;
-    RING_PUBLISH();                                     /* read the frame only after the flag */
+    RING_PUBLISH();
+    sx_read_slot = SX_READ_FRAME;
     *p = sx_frame;
     *n = sx_frame_len;
     return 1;
 }
 static void ota_frame_done(void)
 {
-    RING_PUBLISH();                                     /* done with the frame before the ISR may refill it */
-    sx_ready = 0;
+    RING_PUBLISH();
+    if (sx_read_slot == SX_READ_MARKER)
+        sx_bank_marker_ready = 0;
+    else if (sx_read_slot == SX_READ_SUPPLEMENT)
+        sx_supplement_len = 0;
+    else
+        sx_ready = 0;
 }
+
 #endif
 
 static void ep1_tx(void)

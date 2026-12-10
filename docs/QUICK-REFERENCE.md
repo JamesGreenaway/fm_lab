@@ -26,7 +26,7 @@ Knobs 1..4 set **SOURCE / DEPTH / POLAR / BEND**.
 | Button | Tap | Hold |
 | --- | --- | --- |
 | **HOME** | Back to HOME. On HOME: the next screen — algorithm → spectrum → scope | — |
-| **EDIT** | On HOME: `LEVEL RATIO DETUNE WAVE` for one operator; again: next operator | The OPERATOR page; again: next bank |
+| **EDIT** | On HOME: `LEVEL RATIO DETUNE MODE` for one operator; again: next operator | The OPERATOR page; again: next bank |
 | **ENV** | On HOME: `ATK DEC SUS REL` for one operator; again: next operator. On `GLOBAL` or `PITCH`: that envelope off / on | The ENVELOPE page; again: next bank |
 | **LFO** | On HOME: this operator's `A M SENS`; again: next operator. On `GLOBAL`: the LFO's wave | The LFO page; again: next bank |
 | **FX** | On HOME: the four effects' `MIX` | The EFFECTS page, one effect a bank; again: next effect |
@@ -62,7 +62,7 @@ Three screens, **HOME** steps through them. With nothing tapped, the knobs are:
 | Screen | Knobs | **SELECT** |
 | --- | --- | --- |
 | Algorithm diagram | `LVL 1`–`LVL 4` | → `LVL 5 6` + `FEEDBK` → `RAT 1-4` → `RAT 5 6` + `FEEDBK` |
-| Spectrum (`FILTER`) | `CUT RESO TYPE SPAN` — the filter | — |
+| Spectrum (`SPECTRUM`) | Fourth knob sets `SPAN` | — |
 | Scope | as the diagram | as the diagram |
 
 A tap of **EDIT**, **ENV**, **LFO**, **FX**, **ARP** or **SEQ** borrows the knobs; the title says so
@@ -72,7 +72,7 @@ A tap of **EDIT**, **ENV**, **LFO**, **FX**, **ARP** or **SEQ** borrows the knob
 
 | Page | Banks (**SELECT** or the page's button walks them) |
 | --- | --- |
-| OPERATOR | `LEVEL RATIO DETUNE WAVE` · `MODE COARSE FINE V SENS` · `AMSENS RT SCL BRK PT L DEP` · `R DEP L CRV R CRV` |
+| OPERATOR | `LEVEL RATIO DETUNE MODE` · `COARSE FINE V SENS AMSENS` · `RT SCL BRK PT L DEP R DEP` · `L CRV R CRV` |
 | ENVELOPE | `ATTACK DECAY SUSTAIN RELEASE` · then the four segments, a rate and its level each. On `PITCH`: the pitch envelope's four. |
 | LFO | `SPEED DELAY WAVE` · `P MOD A MOD PMSENS` · `K SYNC` |
 | GLOBAL | `ALGO FEEDBK O SYNC TRANSP` · the pitch envelope's rates · its levels · `MIDICH PRG CH S RATE BITS` · `OUTPUT` (stereo / mono) · system diagnostics. The CPU meter is the bottom line; the firmware version is top right. |
@@ -87,7 +87,7 @@ The final GLOBAL bank (**6/6**) shows app CPU/peak, active voices, LATE callback
 and build. **GLO** or **SELECT** walks to it; **SEL** requests peak/LATE reset on the next audio
 callback, without muting/soloing or changing settings. The four parameter knobs are read-only.
 At the recorded peak, **SYN** is voices/envelopes/downsampling, **FX** is effects, **CTL** is
-controllers/notes/ARP/SEQ, and **POST** is filter/quality/analyser/output processing.
+controllers/notes/ARP/SEQ, and **POST** is quality/analyser/output processing.
 Percentages use the 256-frame 44.1 kHz deadline (~5.80 ms); they exclude other USB/platform/mastering
 work. LATE counts app callbacks exceeding that deadline, not hardware underruns.
 Host builds explicitly say **NOT DEVICE**; hardware headroom still needs testing on the instrument.
@@ -96,6 +96,6 @@ Host builds explicitly say **NOT DEVICE**; hardware headroom still needs testing
 
 | | Kept |
 | --- | --- |
-| **In the voice** (DX7 data; `*` while edited) | Everything on OPERATOR, ENVELOPE, LFO and GLOBAL's first three banks, the pitch envelope, operator waves. **SAVE** to a user slot; turn **PRESETS** off and back to throw an edit away. |
-| **With the instrument** (saved by itself) | Octave, mono/poly, the global envelope and its switch, the pitch envelope's switch, filter, effects, spectrum span, MIDI channel, program change, sample rate and bit depth, stereo / mono output, arp and looper settings, the phrase. |
+| **In the voice** (DX7 data; `*` while edited) | Everything on OPERATOR, ENVELOPE, LFO and GLOBAL's first three banks, the pitch envelope. **SAVE** to a user slot; turn **PRESETS** off and back to throw an edit away. |
+| **With the instrument** (saved by itself) | Octave, mono/poly, the global envelope and its switch, the pitch envelope's switch, effects, spectrum span, MIDI channel, program change, sample rate and bit depth, stereo / mono output, arp and looper settings, the phrase. |
 | **Not kept** | The operator switches and solo — changing voice brings all six back. |

@@ -22,10 +22,7 @@
  *     another moves the pitch and re-scales the levels but must leave every envelope where it
  *     stands, with the LFO and the pitch EG still running. dx_update() cannot do it -- it resets
  *     the LFO, because a patch change should, and jumps each envelope to stage 2, which on a
- *     decaying voice means L3 and so silence.
- *   - each operator has a wave (dxv_t.wave, from the voice's bytes 156..161; dx_wave): sine, as the
- *     DX7, or one of seven others. dx_op and dx_op_fb keep Dexed's loop untouched for a sine and take
- *     a second loop for anything else, so a voice of sines renders exactly as it did. */
+ *     decaying voice means L3 and so silence. */
 #ifndef DX_LG_N
 #define DX_LG_N 5                /* SLOOP renders blocks of CTL = 32 samples */
 #endif
@@ -46,27 +43,6 @@ static inline int32_t dx_sin(int32_t phase)    /* Sin::lookup, Q24 phase -> Q24 
     int32_t lowbits = phase & ((1 << 14) - 1);
     int32_t pi = (phase >> 13) & (1023 << 1);
     return DX_SINTAB[pi + 1] + (int32_t)(((int64_t)DX_SINTAB[pi] * lowbits) >> 14);
-}
-
-/* FM Lab's. The operator's wave at phase (Q24, one cycle = 2^24), full scale as dx_sin's. The first
- * six are the sine table read differently -- Yamaha's OPL and TX81Z family of shapes -- and SQUARE
- * and SAW are the two every subtractive synth starts from: odd harmonics only, and all of them.
- *   0 SINE  1 HALF: the top half only  2 ABS: both halves up  3 QUARTER: quarter-sine pulses
- *   4 ALT: a sine at twice the speed, then nothing  5 CAMEL: ALT with both halves up
- *   6 SQUARE  7 SAW: rising, through zero at phase 0 as the sine does */
-static inline int32_t dx_wave(int32_t phase, int w)
-{
-    int32_t p = phase & 0xffffff;
-    switch (w) {
-    case 1: return p < 0x800000 ? dx_sin(p) : 0;
-    case 2: return dx_sin(p & 0x7fffff);
-    case 3: return (p & 0x400000) ? 0 : dx_sin(p & 0x3fffff);
-    case 4: return p < 0x800000 ? dx_sin(p << 1) : 0;
-    case 5: return p < 0x800000 ? dx_sin((p << 1) & 0x7fffff) : 0;
-    case 6: return p < 0x800000 ? (1 << 24) : -(1 << 24);
-    case 7: return (((p + 0x800000) & 0xffffff) << 1) - (1 << 24);
-    default: return dx_sin(p);
-    }
 }
 
 static inline int32_t dx_exp2(int32_t x)       /* Exp2::lookup, Q24 -> Q24 */
@@ -236,7 +212,7 @@ static const int8_t DX_PITCH[100] = {
 
 typedef struct {
     uint8_t rates[4], levels[4];
-    uint8_t ix, rising, down;
+    uint8_t ix, rising, down, rate_scale;
     int32_t level, target, inc;
 } dx_penv_t;
 
@@ -246,7 +222,8 @@ static void dx_penv_advance(dx_penv_t *p, int newix)
     if (newix < 4) {
         p->target = DX_PITCH[p->levels[newix]] * (1 << 19);
         p->rising = p->target > p->level;
-        p->inc = DX_PRATE[p->rates[newix]] * DX_PENV_UNIT;
+        uint32_t rate = p->rates[newix] + p->rate_scale;
+        p->inc = DX_PRATE[rate > 99u ? 99u : rate] * DX_PENV_UNIT;
     }
 }
 
@@ -259,6 +236,7 @@ static void dx_penv_set(dx_penv_t *p, const uint8_t *r, const uint8_t *l)
     }
     p->level = DX_PITCH[l[3]] * (1 << 19);
     p->down = 1;
+    p->rate_scale = 0;
     dx_penv_advance(p, 0);
 }
 
@@ -366,12 +344,16 @@ typedef struct {
     int32_t fb[2];
     uint32_t ams[6];
     uint8_t fixed[6];
-    uint8_t wave[6];             /* FM Lab: 0 = sine */
     uint8_t alg, fb_shift, on;
     int32_t pmdepth, pmsens, amdepth;
     int32_t bright;              /* sloopDX: the modulators' level offset, Q24 log2 (0 = as Dexed) */
-    int32_t controller_vibrato, controller_bias;
-    uint8_t controller_mutes;
+    int32_t controller_vibrato, controller_bias, key_pitch_offset, random_pitch;
+    int32_t supp_pitch_bias, glide_offset, glide_target, master_tune, part_bend;
+    uint32_t glide_rate;
+    uint8_t glide_step;
+    uint32_t supp_amp_mod, supp_eg_bias;
+    uint8_t supp_pitch_mod;
+    uint8_t controller_mutes, peg_shift, peg_velocity, bend_blocked, use_part_bend;
 } dxv_t;
 
 static const uint8_t DX_ALG[32][6] = {      /* FmCore::algorithms (Dexed) */
@@ -428,16 +410,29 @@ static int32_t dx_osc_freq(int note, int fixed, int coarse, int fine, int detune
     return lf;
 }
 
+static uint8_t dx_rate_scale(int note, uint8_t sensitivity)
+{
+    int x = note / 3 - 7;
+    x = x < 0 ? 0 : x > 31 ? 31 : x;
+    return (uint8_t)((sensitivity * x) >> 3);
+}
+
 /* an operator's output level (key scaling and velocity in) and its rate scaling, as Dx7Note::init */
 static int dx_op_level(const uint8_t *o, int note, int vel, int *rs)
 {
     int ol = dx_scaleoutlevel(o[16]) + dx_scale_level(note, o[8], o[9], o[10], o[11], o[12]);
     int vv = DX_VELDATA[(vel < 0 ? 0 : vel > 127 ? 127 : vel) >> 1] - 239;
-    int x = note / 3 - 7;
     ol = ol > 127 ? 127 : ol;
     ol = ol * 32 + ((o[15] * vv + 7) >> 3) * 16;
-    x = x < 0 ? 0 : x > 31 ? 31 : x;
-    *rs = (o[13] * x) >> 3;
+    *rs = dx_rate_scale(note, o[13]);
+    return ol < 0 ? 0 : ol;
+}
+
+static int dx_fractional_level(const uint8_t *op, int note, uint32_t velocity, int level, int *rs)
+{
+    int vv = DX_VELDATA[(velocity > 127u ? 127u : velocity) >> 1] - 239;
+    int ol = (level * 127 * 32 + 127) / 255 + ((op[15] * vv + 7) >> 3) * 16;
+    *rs = dx_rate_scale(note, op[13]);
     return ol < 0 ? 0 : ol;
 }
 
@@ -451,7 +446,6 @@ static void dx_update(dxv_t *v, const uint8_t *p, int note, int vel)
         int rs, ol = dx_op_level(o, note, vel, &rs);
         dx_env_update(&v->env[op], o, o + 4, ol, rs);
         v->fixed[op] = o[17];
-        v->wave[op] = p[DX_WAVE + op] & 7;
         v->base[op] = dx_osc_freq(note, o[17], o[18], o[19], o[20]);
         v->ams[op] = DX_AMSENS[o[14] & 3];
     }
@@ -492,7 +486,6 @@ static void dx_init(dxv_t *v, const uint8_t *p, int note, int vel)
         int rs, ol = dx_op_level(o, note, vel, &rs);
         dx_env_init(&v->env[op], o, o + 4, ol, rs);
         v->fixed[op] = o[17];
-        v->wave[op] = p[DX_WAVE + op] & 7;
         v->base[op] = dx_osc_freq(note, o[17], o[18], o[19], o[20]);
         v->ams[op] = DX_AMSENS[o[14] & 3];
         v->phase[op] = 0;
@@ -509,6 +502,11 @@ static void dx_init(dxv_t *v, const uint8_t *p, int note, int vel)
     dx_lfo_keydown(&v->lfo);
     v->bright = 0;
     v->controller_vibrato = v->controller_bias = 0; v->controller_mutes = 0;
+    v->peg_shift = v->peg_velocity = v->bend_blocked = v->use_part_bend = 0;
+    v->key_pitch_offset = v->random_pitch = v->supp_pitch_bias = 0;
+    v->glide_offset = v->glide_target = v->master_tune = 0;
+    v->glide_rate = v->glide_step = 0;
+    v->supp_pitch_mod = v->supp_amp_mod = v->supp_eg_bias = 0;
     v->on = 1;
 }
 
@@ -531,27 +529,16 @@ static int dx_playing(const dxv_t *v)          /* any carrier envelope still act
     return 0;
 }
 
-/* FmOpKernel: one operator over the block (input: the modulation bus, 0 = none). w: the wave, and
- * anything but a sine takes its own loop, so the sine's is Dexed's to the instruction.
+/* FmOpKernel renders one operator over the block.
  * dx_os 1 renders the block twice over, at 88.2 kHz: freq is then half a 44.1 kHz step, and the
  * caller takes the 2 * DX_N samples back down. The envelopes and the LFO still move once a block. */
 static uint8_t dx_os;
 static void dx_op(int32_t *out, const int32_t *in, int32_t phase, int32_t freq, int32_t g1, int32_t g2, int add,
-                  int w, uint32_t os)
+                  uint32_t os)
 {
     int n = DX_N << os;
     int32_t dg = (g2 - g1 + (n >> 1)) >> (DX_LG_N + os), g = g1;
     int i;
-    if (w) {
-        for (i = 0; i < n; i++) {
-            int32_t y;
-            g += dg;
-            y = (int32_t)(((int64_t)dx_wave((int32_t)((uint32_t)phase + (uint32_t)(in ? in[i] : 0)), w) * g) >> 24);
-            out[i] = add ? out[i] + y : y;
-            phase = (int32_t)((uint32_t)phase + (uint32_t)freq);
-        }
-        return;
-    }
     for (i = 0; i < n; i++) {
         int32_t y;
         g += dg;
@@ -562,25 +549,11 @@ static void dx_op(int32_t *out, const int32_t *in, int32_t phase, int32_t freq, 
 }
 
 static void dx_op_fb(int32_t *out, int32_t phase, int32_t freq, int32_t g1, int32_t g2, int32_t *fb, int shift,
-                     int add, int w, uint32_t os)
+                     int add, uint32_t os)
 {
     int n = DX_N << os;
     int32_t dg = (g2 - g1 + (n >> 1)) >> (DX_LG_N + os), g = g1, y0 = fb[0], y = fb[1];
     int i;
-    if (w) {
-        for (i = 0; i < n; i++) {
-            int32_t s;
-            g += dg;
-            s = (y0 + y) >> (shift + 1);
-            y0 = y;
-            y = (int32_t)(((int64_t)dx_wave((int32_t)((uint32_t)phase + (uint32_t)s), w) * g) >> 24);
-            out[i] = add ? out[i] + y : y;
-            phase = (int32_t)((uint32_t)phase + (uint32_t)freq);
-        }
-        fb[0] = y0;
-        fb[1] = y;
-        return;
-    }
     for (i = 0; i < n; i++) {
         int32_t s;
         g += dg;
@@ -599,6 +572,27 @@ static void dx_op_fb(int32_t *out, int32_t phase, int32_t freq, int32_t g1, int3
  * lfo_delay as Dexed's synth gives them (dx_compute_lfo: the note's own) */
 static uint8_t dx_peg_off;                       /* FM Lab's: the pitch envelope runs, but is not heard */
 
+/* Shift ratio operators while advancing the sounding pitch towards its target.
+ * The DX7 pitch-envelope rate curve also drives portamento. */
+static int32_t dx_glide(dxv_t *v)
+{
+    int32_t offset = v->glide_offset, delta = v->glide_target - offset;
+    uint32_t distance, speed;
+    if (!delta)
+        return offset;
+    distance = (uint32_t)(delta < 0 ? -delta : delta);
+    speed = v->glide_rate * (v->glide_step ? 3u : (distance >> 22) + 1u);
+    if (speed >= distance)
+        v->glide_offset = v->glide_target;
+    else
+        v->glide_offset += delta < 0 ? -(int32_t)speed : (int32_t)speed;
+    if (v->glide_step) {
+        int32_t unit = v->glide_step * (16777216 / 12);
+        offset = offset < 0 ? -((-offset + unit / 2) / unit * unit) : (offset + unit / 2) / unit * unit;
+    }
+    return offset;
+}
+
 static void dx_compute_state(dxv_t *v, int32_t *out, int32_t lfo_val, int32_t lfo_delay, int32_t pitch,
                              int32_t bus[2][2 * DX_N], uint32_t os, uint32_t peg_off)
 {
@@ -607,15 +601,26 @@ static void dx_compute_state(dxv_t *v, int32_t *out, int32_t lfo_val, int32_t lf
     int32_t pmod, amod, senslfo, pm1;
     uint32_t pmd;
     int op;
+    if (v->use_part_bend) pitch = v->part_bend;
+    if (v->bend_blocked)
+        pitch = 0;
+    pitch += v->supp_pitch_bias + v->master_tune;
     /* The controller adds depth to the patch LFO without replacing its programmed modulation. */
     pmd = (uint32_t)v->pmdepth * (uint32_t)lfo_delay;
+    if (v->supp_pitch_mod) {
+        uint32_t depth = (pmd >> 24) + 2u * v->supp_pitch_mod;
+        pmd = (depth > 255u ? 255u : depth) << 24;
+    }
     senslfo = v->pmsens * (lfo_val - (1 << 23));
     pm1 = (int32_t)(((int64_t)pmd * (int64_t)senslfo) >> 39);
     pm1 = pm1 < 0 ? -pm1 : pm1;
     pmod = dx_penv_sample(&v->penv);
+    pmod >>= v->peg_shift;
+    if (v->peg_velocity)
+        pmod = (int32_t)(((int64_t)pmod * v->peg_velocity) / 127);
     if (peg_off)
         pmod = 0;
-    pmod += pm1 * (senslfo < 0 ? -1 : 1) + pitch;
+    pmod += pm1 * (senslfo < 0 ? -1 : 1) + pitch + dx_glide(v);
     if (v->controller_vibrato) {
         int32_t wheel = (int32_t)(((int64_t)(lfo_val-(1 << 23))*v->controller_vibrato) >> 23);
         pmod += (int32_t)(((int64_t)wheel*lfo_delay) >> 24);
@@ -623,10 +628,16 @@ static void dx_compute_state(dxv_t *v, int32_t *out, int32_t lfo_val, int32_t lf
     /* amplitude: the LFO */
     lfo_val = (1 << 24) - lfo_val;
     amod = (int32_t)(uint32_t)(((int64_t)v->amdepth * lfo_delay) >> 8);
-    amod = (int32_t)(uint32_t)(((uint64_t)(uint32_t)amod * (uint64_t)(uint32_t)lfo_val) >> 24);
+    if (v->supp_amp_mod || v->supp_eg_bias) {
+        uint32_t limit = (1u << 24) - v->supp_eg_bias;
+        uint32_t depth = (uint32_t)amod + v->supp_amp_mod;
+        if (depth > limit) depth = limit;
+        amod = (int32_t)(((uint64_t)depth * (uint32_t)lfo_val) >> 24) + (int32_t)v->supp_eg_bias;
+    } else
+        amod = (int32_t)(uint32_t)(((uint64_t)(uint32_t)amod * (uint64_t)(uint32_t)lfo_val) >> 24);
     for (op = 0; op < 6; op++) {                 /* Dx7Note::compute: frequency and level per operator */
         int32_t level;
-        fq[op] = dx_freq(v->base[op] + (v->fixed[op] ? pitch : pmod));
+        fq[op] = dx_freq(v->base[op] + (v->fixed[op] ? pitch : pmod + v->key_pitch_offset + v->random_pitch));
         level = dx_env_sample(&v->env[op]);
         if (v->ams[op]) {                        /* (Dexed: a float exp per block; here a table) */
             uint32_t sensamp = (uint32_t)(((uint64_t)(uint32_t)amod * v->ams[op]) >> 24);
@@ -656,11 +667,11 @@ static void dx_compute_state(dxv_t *v, int32_t *out, int32_t lfo_val, int32_t lf
                 add = 0;
             if (inb == 0 || !has[inb]) {
                 if ((fl & 0xc0) == 0xc0 && v->fb_shift < 16)
-                    dx_op_fb(o, v->phase[op], f, g1, g2, v->fb, v->fb_shift, add, v->wave[op], os);
+                    dx_op_fb(o, v->phase[op], f, g1, g2, v->fb, v->fb_shift, add, os);
                 else
-                    dx_op(o, 0, v->phase[op], f, g1, g2, add, v->wave[op], os);
+                    dx_op(o, 0, v->phase[op], f, g1, g2, add, os);
             } else {
-                dx_op(o, bus[inb - 1], v->phase[op], f, g1, g2, add, v->wave[op], os);
+                dx_op(o, bus[inb - 1], v->phase[op], f, g1, g2, add, os);
             }
             has[outb] = 1;
         } else if (!add) {

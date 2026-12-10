@@ -15,7 +15,7 @@
 #define MI_BYTES 72u
 #define MI_GROUP_COUNT (sizeof mi_groups/sizeof mi_groups[0])
 enum { MI_NONE, MI_VIBRATO, MI_AMPLITUDE, MI_VOLUME, MI_EXPRESSION, MI_PAN,
-       MI_CUTOFF, MI_RESONANCE, MI_BRIGHTNESS, MI_REVERB, MI_CHORUS, MI_DELAY, MI_PHASER };
+       MI_LEGACY_CUTOFF, MI_LEGACY_RESONANCE, MI_BRIGHTNESS, MI_REVERB, MI_CHORUS, MI_DELAY, MI_PHASER };
 enum { MI_IGNORED, MI_CONTROL, MI_PEDAL, MI_SOUND_OFF, MI_RESET, MI_NOTES_OFF,
        MI_LEARNED, MI_RESERVED };
 typedef struct { uint8_t source, target, depth, negative; } mi_route_t;
@@ -46,9 +46,9 @@ static int mi_reserved(uint32_t cc)
 
 static void mi_defaults(mi_config_t *c)
 {
-    static const uint8_t cc[] = {1,7,11,10,74,71,91,93,MI_PRESSURE,MI_PRESSURE};
-    static const uint8_t target[] = {MI_VIBRATO,MI_VOLUME,MI_EXPRESSION,MI_PAN,MI_CUTOFF,
-                                    MI_RESONANCE,MI_REVERB,MI_CHORUS,MI_VIBRATO,MI_BRIGHTNESS};
+    static const uint8_t cc[] = {1,7,11,10,MI_OFF,MI_OFF,91,93,MI_PRESSURE,MI_PRESSURE};
+    static const uint8_t target[] = {MI_VIBRATO,MI_VOLUME,MI_EXPRESSION,MI_PAN,MI_NONE,
+                                    MI_NONE,MI_REVERB,MI_CHORUS,MI_VIBRATO,MI_BRIGHTNESS};
     uint32_t i;
     memset(c, 0, sizeof *c);
     c->magic = MI_MAGIC; c->bend_range = 2;
@@ -251,9 +251,16 @@ static int32_t mi_value(uint32_t target, int32_t base, int32_t lo, int32_t hi)
     return value < lo ? lo : value > hi ? hi : value;
 }
 
+static int32_t mi_pitch_range(uint8_t range)
+{
+    if (range == 0xffu)
+        range = mi_audio.config.bend_range;
+    return (int32_t)(((int64_t)mi_bend.current * range * 256) >> 16);
+}
+
 static int32_t mi_pitch(void)
 {
-    return (int32_t)(((int64_t)mi_bend.current * mi_audio.config.bend_range * 256) >> 16);
+    return mi_pitch_range(0xffu);
 }
 
 static void mi_output_prepare(uint32_t n)
@@ -280,7 +287,7 @@ static void mi_stereo(int32_t *left, int32_t *right)
 static const char *mi_target_name(uint32_t target)
 {
     static const char *const common[] = {"NONE","VIBRATO","AMPLITUDE","VOLUME","EXPRESSION","PAN",
-        "CUTOFF","RESONANCE","BRIGHTNESS","REVERB","CHORUS","DELAY","PHASER"};
+        "NONE","NONE","BRIGHTNESS","REVERB","CHORUS","DELAY","PHASER"};
     return target < 13u ? common[target] : mi_extra_names[target-13u];
 }
 
